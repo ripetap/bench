@@ -52,7 +52,7 @@ class TestBatchKRegistryAndGoldens(unittest.TestCase):
             expected_weight = {
                 "raft_sim": 10,
                 "onebrc_parallel": 10,
-                "resp_kv_concurrent": 18,
+                "resp_kv_concurrent": 25,
             }.get(name, 2)
             self.assertEqual(suite.SHARD_WEIGHTS.get(name), expected_weight)
             self.assertIn(name, summary.BENCH_DESCRIPTIONS)

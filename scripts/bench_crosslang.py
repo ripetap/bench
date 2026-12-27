@@ -745,7 +745,7 @@ SHARD_WEIGHTS: dict[str, int] = {
     "algorithm_search": 9,
     "math_bits": 6,
     "http_concurrent": 36,
-    "resp_kv_concurrent": 18,
+    "resp_kv_concurrent": 25,
     "onebrc_parallel": 10,
     "raft_sim": 10,
     "file_roundtrip": 8,
