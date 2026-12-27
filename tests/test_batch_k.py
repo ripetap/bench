@@ -49,7 +49,12 @@ class TestBatchKRegistryAndGoldens(unittest.TestCase):
         for name, (langs, cat) in BATCH_K_SPECS.items():
             self.assertIn(name, suite.BY_NAME)
             self.assertEqual(suite.BY_NAME[name].langs, langs)
-            self.assertEqual(suite.SHARD_WEIGHTS.get(name), 2)
+            expected_weight = {
+                "raft_sim": 10,
+                "onebrc_parallel": 10,
+                "resp_kv_concurrent": 18,
+            }.get(name, 2)
+            self.assertEqual(suite.SHARD_WEIGHTS.get(name), expected_weight)
             self.assertIn(name, summary.BENCH_DESCRIPTIONS)
             self.assertEqual(summary.BENCH_DESCRIPTIONS[name][2], cat)
             golden_bytes = (GOLDEN / f"{name}.txt").read_bytes()

@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: xulang-org/xu
-          ref: 17b00304cc8526ef4487c1722eab8833b696f08b
+          ref: ${{ (github.ref_name == 'dev' || github.base_ref == 'dev') && 'dev' || 'main' }}
           path: xu
       - uses: actions/setup-python@v7
         with:
