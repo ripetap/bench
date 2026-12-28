@@ -22,6 +22,8 @@ clang-manifest:
 test:
 	$(PYTHON) -m pytest tests scripts/test_bench_game.py
 
-.PHONY: nbody-residency
+.PHONY: nbody-residency escape-budget
 nbody-residency:
 	./scripts/test_nbody_residency.sh $(ARGS)
+escape-budget:
+	$(PYTHON) scripts/bench_escape_budget.py $(ARGS)
