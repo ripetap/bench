@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -52,10 +54,22 @@ def test_check_budget_passes_within_limits():
     assert beb.check_budget(m, max_check_ms=1500, max_wall_s=5.0, max_rss_mib=384.0) == []
 
 
+def test_generate_synthetic_workspace_layout(tmp_path: Path):
+    entry = beb.generate_synthetic_workspace(tmp_path / "ws", n_modules=4)
+    assert entry == tmp_path / "ws" / "main.xu"
+    assert entry.is_file()
+    assert (tmp_path / "ws" / "xu.xun").is_file()
+    for idx in range(4):
+        assert (tmp_path / "ws" / f"m{idx:02d}" / "mod.xu").is_file()
+
+
 def test_synthetic_escape_budget_end_to_end():
     xu_root = beb.DEFAULT_XU_ROOT
     bin_xu = xu_root / "bin" / "xu"
     if not (bin_xu.is_file() and os.access(bin_xu, os.X_OK)):
-        bin_xu = resolve_product_compiler()
+        try:
+            bin_xu = resolve_product_compiler()
+        except SystemExit as exc:
+            pytest.skip(f"hosted xu compiler unavailable: {exc}")
     rc = beb.main(["--xu", str(bin_xu), "--xu-root", str(xu_root), "--synthetic"])
     assert rc == 0
