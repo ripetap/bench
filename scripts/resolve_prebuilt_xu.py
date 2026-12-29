@@ -307,7 +307,7 @@ def main() -> int:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--probe", action="store_true", help="check whether an official release binary with matching provenance exists")
     mode.add_argument("--fetch", action="store_true", help="download and verify a target binary + write compiler-identity.json")
-    ap.add_argument("--xu-repo", default="xulang-org/xu")
+    ap.add_argument("--xu-repo", default="xu-language/xu")
     ap.add_argument("--xu-commit", required=True)
     ap.add_argument("--xu-root", type=Path, required=True)
     ap.add_argument("--tag", default="")

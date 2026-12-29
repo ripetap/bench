@@ -243,8 +243,8 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
                 for fname in ("crosslang.txt", f"benchmarks-{pid}.json", "github_summary.md", "compiler-identity.json"):
                     self.assertTrue((pdir / fname).is_file(), f"missing {fname} for {pid}")
 
-            # Verify compatibility with xulang-org/scripts/import-benchmarks.py if sibling repo is checked out.
-            site_scripts = ROOT.parent / "xulang-org" / "scripts"
+            # Verify compatibility with website/scripts/import-benchmarks.py if sibling repo is checked out.
+            site_scripts = ROOT.parent / "website" / "scripts"
             if (site_scripts / "import-benchmarks.py").is_file():
                 import importlib.util
                 sys.path.insert(0, str(site_scripts))
@@ -367,7 +367,7 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
             merged_txt = (out_root / "benchmark-reports-linux-x64" / "crosslang.txt").read_text(encoding="utf-8")
             self.assertIn(f"# go: {expected_go}", merged_txt)
 
-            site_scripts = ROOT.parent / "xulang-org" / "scripts"
+            site_scripts = ROOT.parent / "website" / "scripts"
             if (site_scripts / "import-benchmarks.py").is_file():
                 import importlib.util
                 sys.path.insert(0, str(site_scripts))

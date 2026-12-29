@@ -14,7 +14,7 @@ wrapper 编译。跨语言对照需要相应语言的工具链。运行时对拍
 从本仓库根目录执行以下命令。需要 Make、Python 3、Bash；`make test` 另需
 `pytest`（可在虚拟环境中用 `python3 -m pip install pytest` 安装）。
 实际编译 Xu 负载前，须在 `XU_ROOT` 中准备可执行的 hosted 产品编译器
-（通常为 `bin/xu`；参见 [Xu 仓库说明](https://github.com/xulang-org/xu)）；列出负载和运行
+（通常为 `bin/xu`；参见 [Xu 仓库说明](https://github.com/xu-language/xu)）；列出负载和运行
 Python 测试不需要先构建 Xu。跨语言测试按已安装的 Clang、Clang++、Rust、Go 等工具链运行可用对照，报告中的缺失项不能视为测量结果。
 
 ```sh
@@ -71,7 +71,7 @@ RSS 表头标明实际采样协议。编译器提供 `--timings` 时，报告显
 每次请求建立新 TCP 连接，校验响应正文和固定校验和；Xu、Go、C++、Rust 提供对照实现。
 Go 使用 `net/http`，Rust 使用标准库线程与最小 HTTP 服务，结果包含连接、调度和协议开销。
 Xu 0.13.1 的六平台历史横测包含该负载及其 Go、Rust 对照（当时共 72 项负载，现已扩充至 161 项跨语言负载与 15 项确定性标准库基准）。
-[Actions 实测记录](https://github.com/xulang-org/bench/actions/runs/44875498918)
+[Actions 实测记录](https://github.com/xu-language/bench/actions/runs/44875498918)
 Windows 的临时 TCP 端口会被 `TIME_WAIT` 保留。每次启动该负载前，工具读取实际 IPv4
 动态端口范围与 TCP 表，等待足够容纳 3200 次新连接及 1024 个余量；各语言使用同一准入
 策略。等待最多 300 秒并单独记录，不计入目标 wall/CPU/RSS，也不修改系统设置。完整

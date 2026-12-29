@@ -18,7 +18,7 @@ jobs:
           path: bench
       - uses: actions/checkout@v6
         with:
-          repository: xulang-org/xu
+          repository: xu-language/xu
           ref: ${{ (github.ref_name == 'dev' || github.base_ref == 'dev') && 'dev' || 'main' }}
           path: xu
       - uses: actions/setup-python@v7
