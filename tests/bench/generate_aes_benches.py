@@ -2,13 +2,13 @@
 """Regenerate the matched, software-only i64 AES benchmark ports (including Xu).
 
 All cross-language AES benchmarks (`aes{128,192,256}_{encrypt,decrypt,key_setup}`)
-use the same pure-software byte-algebra kernel across Xu, C, Rust, and Go.
+use the same pure-software byte-algebra kernel across Xu, C, C++, Rust, and Go.
 Hardware-accelerated `#crypto/aes` benchmarking is tracked separately in
 `tests/bench/stdlib/crypto_aes_hw.xu`.
 
 Run from the `bench` repository root:
   python3 tests/bench/generate_aes_benches.py --xu-only
-  python3 tests/bench/generate_aes_benches.py  # regenerates all 4 languages + checks FIPS-197
+  python3 tests/bench/generate_aes_benches.py  # regenerates all 5 languages + checks FIPS-197
 """
 from __future__ import annotations
 
@@ -471,11 +471,12 @@ def indices(text: str, lang: str) -> str:
             end += 1
         inner = indices(text[start : end - 1], lang)
         name = m[1]
-        result += (
-            name + ".data[" + inner + "]"
-            if lang == "c"
-            else name + "[(" + inner + ") as usize]"
-        )
+        if lang == "c":
+            result += name + ".data[" + inner + "]"
+        elif lang == "cpp":
+            result += name + "[static_cast<size_t>(" + inner + ")]"
+        else:
+            result += name + "[(" + inner + ") as usize]"
         i = end
     return result
 
@@ -487,12 +488,13 @@ def translate(body: str, lang: str) -> str:
         if not line or line.startswith("//"):
             continue
         line = line.replace("[]int{}", "EMPTY")
-        line = line.replace("$&s", {"c": "s", "go": "s", "rs": "&mut s"}[lang])
+        line = line.replace("$&s", {"c": "s", "cpp": "s", "go": "s", "rs": "&mut s"}[lang])
         for var in ("key", "src"):
             line = line.replace(
                 var + ".len",
                 {
                     "c": var + ".len",
+                    "cpp": f"static_cast<int64_t>({var}.size())",
                     "go": "int64(len(" + var + "))",
                     "rs": var + ".len() as i64",
                 }[lang],
@@ -502,6 +504,7 @@ def translate(body: str, lang: str) -> str:
             var, bound = m.groups()
             line = {
                 "c": f"for (int64_t {var}=0; {var} < {bound}; {var}++) {{",
+                "cpp": f"for (int64_t {var} = 0; {var} < {bound}; ++{var}) {{",
                 "go": f"for {var} := int64(0); {var} < {bound}; {var}++ {{",
                 "rs": f"for {var} in 0i64..({bound}) {{",
             }[lang]
@@ -514,11 +517,14 @@ def translate(body: str, lang: str) -> str:
                 if expr == "EMPTY":
                     expr = {
                         "c": "vnew()",
+                        "cpp": "std::vector<int64_t>()",
                         "go": "[]int64{}",
                         "rs": "Vec::<i64>::new()",
                     }[lang]
                 if lang == "c":
                     line = ("Vec" if array else "bool" if boolean else "int64_t") + " " + var + " = " + expr
+                if lang == "cpp":
+                    line = ("std::vector<int64_t>" if array else "bool" if boolean else "int64_t") + " " + var + " = " + expr
                 if lang == "go":
                     line = var + " := " + (expr if array or boolean else "int64(" + expr + ")")
                 if lang == "rs":
@@ -536,6 +542,7 @@ def translate(body: str, lang: str) -> str:
                     var, expr = m.groups()
                     line = {
                         "c": f"vpush(&{var}, {expr})",
+                        "cpp": f"{var}.push_back({expr})",
                         "go": f"{var} = append({var}, {expr})",
                         "rs": f"{var}.push({expr})",
                     }[lang]
@@ -545,13 +552,13 @@ def translate(body: str, lang: str) -> str:
                     line = "for " + line[6:]
         line = line.replace(
             "EMPTY",
-            {"c": "vnew()", "go": "[]int64{}", "rs": "Vec::<i64>::new()"}[lang],
+            {"c": "vnew()", "cpp": "std::vector<int64_t>()", "go": "[]int64{}", "rs": "Vec::<i64>::new()"}[lang],
         )
-        if lang in ("c", "rs"):
+        if lang in ("c", "cpp", "rs"):
             line = indices(line, lang)
-        if lang in ("c", "rs") and not line.endswith(("{", "}")):
+        if lang in ("c", "cpp", "rs") and not line.endswith(("{", "}")):
             line += ";"
-        if lang == "c" and line.startswith(("if ", "while ")):
+        if lang in ("c", "cpp") and line.startswith(("if ", "while ")):
             at = line.rfind(" {")
             head, cond = line.split(" ", 1)
             line = head + " (" + cond[: at - len(head) - 1] + ") {"
@@ -595,6 +602,18 @@ def emit_peer_benches() -> None:
         "void inv_shift_rows(Vec s)", "Vec load16(Vec src)",
         "Vec encrypt(Cipher c,Vec src)", "Vec decrypt(Cipher c,Vec src)",
     ]
+    cppsign = [
+        "inline int64_t xtime(int64_t a)",
+        "inline int64_t rotl8(int64_t x, int64_t n)",
+        "inline std::vector<int64_t> make_sbox()",
+        "inline int64_t rcon(int64_t n)",
+        "inline std::vector<int64_t> expand_key(const std::vector<int64_t>& key, const std::vector<int64_t>& sbox)",
+        "inline void shift_rows(std::vector<int64_t>& s)",
+        "inline void inv_shift_rows(std::vector<int64_t>& s)",
+        "inline std::vector<int64_t> load16(const std::vector<int64_t>& src)",
+        "inline std::vector<int64_t> encrypt(const Cipher& c, const std::vector<int64_t>& src)",
+        "inline std::vector<int64_t> decrypt(const Cipher& c, const std::vector<int64_t>& src)",
+    ]
     rsign = [
         "fn xtime(a:i64)->i64", "fn rotl8(x:i64,n:i64)->i64",
         "fn make_sbox()->Vec<i64>", "fn rcon(n:i64)->i64",
@@ -631,11 +650,67 @@ static Vec vnew(void) { return (Vec){0}; }
 static void vpush(Vec *v,int64_t x) { if(v->len==v->cap) {v->cap=v->cap?v->cap*2:4; v->data=realloc(v->data,v->cap*sizeof(int64_t)); if(!v->data) exit(1);} v->data[v->len++]=x; }
 static void vfree(Vec v) {free(v.data);}
 """
+    cpphead = """#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace aes_sw {
+
+struct Cipher {
+    int64_t nr;
+    std::vector<int64_t> rk;
+    std::vector<int64_t> sbox;
+    std::vector<int64_t> inv;
+};
+"""
     heads = {
         "c": chead,
+        "cpp": cpphead,
         "rs": "struct Cipher {nr:i64,rk:Vec<i64>,sbox:Vec<i64>,inv:Vec<i64>}\n",
         "go": 'package main\nimport "fmt"\ntype Cipher struct {nr int64; rk,sbox,inv []int64}\n',
     }
+    cpptails = """inline Cipher new_cipher(const std::vector<int64_t>& key) {
+    std::vector<int64_t> sbox = make_sbox();
+    std::vector<int64_t> inv(256, 0);
+    for (int64_t i = 0; i < 256; ++i) {
+        inv[static_cast<size_t>(sbox[static_cast<size_t>(i)])] = i;
+    }
+    std::vector<int64_t> rk = expand_key(key, sbox);
+    return Cipher{static_cast<int64_t>(key.size()) / 4 + 6, rk, sbox, inv};
+}
+inline void aes_bench(int64_t bits, int64_t op) {
+    std::vector<int64_t> key;
+    std::vector<int64_t> block;
+    for (int64_t i = 0; i < bits / 8; ++i) {
+        key.push_back(i);
+    }
+    for (int64_t i = 0; i < 16; ++i) {
+        block.push_back(i * 17);
+    }
+    if (op == 2) {
+        int64_t sum = 0;
+        for (int64_t i = 0; i < 10000; ++i) {
+            key[0] = i & 255;
+            Cipher c = new_cipher(key);
+            sum += c.rk[static_cast<size_t>(static_cast<int64_t>(c.rk.size()) - 16 + (i & 15))];
+        }
+        std::printf("%lld\\n", static_cast<long long>(sum));
+    } else {
+        Cipher c = new_cipher(key);
+        for (int64_t i = 0; i < 100000; ++i) {
+            block = (op == 0) ? encrypt(c, block) : decrypt(c, block);
+        }
+        for (int64_t i = 0; i < 16; ++i) {
+            std::printf("%02x", static_cast<unsigned>(block[static_cast<size_t>(i)]));
+        }
+        std::puts("");
+    }
+}
+
+}  // namespace aes_sw
+"""
     ctails = """static Cipher new_cipher(Vec key) {
     Vec sbox=make_sbox(),inv=vnew();
     for(int64_t i=0;i<256;i++) vpush(&inv,0);
@@ -684,6 +759,7 @@ func aes_bench(_ bits:Int,_ op:Int) {
     cross = ROOT / "tests/bench/cross"
     for lang, signs, tail in [
         ("c", csign, ctails),
+        ("cpp", cppsign, cpptails),
         ("rs", rsign, rtails),
         ("go", gsign, gtails),
     ]:
@@ -693,13 +769,18 @@ func aes_bench(_ bits:Int,_ op:Int) {
         text += tail
         if lang == "go":
             text = re.sub(r"}\s*\n\s*else", "} else", text)
-        (cross / ("aes_software." + ("h" if lang == "c" else lang))).write_text(text, encoding="utf-8")
+        ext = "h" if lang == "c" else "hpp" if lang == "cpp" else lang
+        (cross / ("aes_software." + ext)).write_text(text, encoding="utf-8")
 
     for bits in (128, 192, 256):
         for op, tag in enumerate(("encrypt", "decrypt", "key_setup")):
             name = f"aes{bits}_{tag}"
             (cross / f"{name}.c").write_text(
                 f'#include "aes_software.h"\nint main(void) {{ aes_bench({bits},{op});return 0;}}\n',
+                encoding="utf-8",
+            )
+            (cross / f"{name}.cpp").write_text(
+                f'#include "aes_software.hpp"\n\nint main() {{\n    aes_sw::aes_bench({bits}, {op});\n    return 0;\n}}\n',
                 encoding="utf-8",
             )
             (cross / f"{name}.rs").write_text(
