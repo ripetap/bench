@@ -9,7 +9,7 @@ The compiler and standard library continue to be built in the Xu repository, whi
 Xu workloads select the product compiler via Xu's hosted seed resolver and compile through a hermetic wrapper. Cross-language comparisons require the corresponding peer toolchains. Runtime parity checks compare the same compiler's default optimization mode against `--no-opt`. Results for these workloads reflect their specific inputs and environments.
 
 Run the following commands from the repository root. Make, Python 3, and Bash are required; `make test` additionally requires `pytest` (which can be installed in a virtual environment via `python3 -m pip install pytest`).
-Before compiling Xu workloads, an executable hosted product compiler must be available in `XU_ROOT` (typically `bin/xu`; see the [Xu repository](https://github.com/xu-language/xu)); listing workloads and running Python tests do not require building Xu first. Cross-language runs execute available peer comparisons based on installed toolchains such as Clang, Clang++, Rust, and Go; missing entries in a report must not be treated as measured results.
+Before compiling Xu workloads, an executable hosted product compiler must be available in `XU_ROOT` (typically `bin/xu`; see the [Xu repository](https://github.com/ripetap/xu)); listing workloads and running Python tests do not require building Xu first. Cross-language runs execute available peer comparisons based on installed toolchains such as Clang, Clang++, Rust, and Go; missing entries in a report must not be treated as measured results.
 
 ```sh
 export XU_ROOT="${XU_ROOT:-$(cd ../xu && pwd)}"
@@ -62,7 +62,7 @@ The [24 Osprey benchmarks](tests/bench/osprey/README.md) preserve upstream origi
 Every request opens a new TCP connection and verifies the response body and a fixed checksum; Xu, Go, C++, and Rust implementations are provided.
 Go uses `net/http`, and Rust uses standard-library threads with a minimal HTTP server, so results include connection, scheduling, and protocol overhead.
 The Xu 0.13.1 six-platform historical run included this workload and its Go and Rust peers (72 workloads at the time; since expanded to 161 cross-language workloads and 15 deterministic standard library benchmarks).
-[Actions run record](https://github.com/xu-language/bench/actions/runs/44875498918)
+[Actions run record](https://github.com/ripetap/bench/actions/runs/44875498918)
 On Windows, ephemeral TCP ports are held in `TIME_WAIT`. Before starting this workload, the harness reads the actual IPv4 dynamic port range and TCP table, waiting until capacity is sufficient for 3,200 new connections plus a 1,024-port margin; the same admission policy applies to every language. Wait time is capped at 300 seconds and recorded separately without being counted toward target wall/CPU/RSS, and system settings are never modified. A full matrix run may therefore include several minutes of cooldown; connection loads and performance thresholds remain unchanged.
 
 `reports/`, curves, and run artifacts stay local and are not committed. Benchmark logs under `docs/` in the original language repository remain there; pass an explicit path when an older baseline is needed.

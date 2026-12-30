@@ -93,7 +93,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           XU_REF: ${{ github.event.inputs.xu_ref || 'main' }}
         run: |
-          SHA=$(gh api "repos/xu-language/xu/commits/$XU_REF" --jq .sha)
+          SHA=$(gh api "repos/ripetap/xu/commits/$XU_REF" --jq .sha)
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "Xu source commit: $SHA"
 
@@ -101,7 +101,7 @@ jobs:
         if: inputs.force_rebuild != true
         uses: actions/checkout@v6
         with:
-          repository: xu-language/xu
+          repository: ripetap/xu
           path: xu
           ref: ${{ steps.resolve.outputs.sha }}
           fetch-depth: 1
@@ -120,7 +120,7 @@ jobs:
           fi
           python3 bench/scripts/resolve_prebuilt_xu.py \
             --probe \
-            --xu-repo xu-language/xu \
+            --xu-repo ripetap/xu \
             --xu-commit "$XU_COMMIT" \
             --xu-root xu \
             --github-output "$GITHUB_OUTPUT"
@@ -164,7 +164,7 @@ jobs:
       - name: Checkout Xu compiler
         uses: actions/checkout@v6
         with:
-          repository: xu-language/xu
+          repository: ripetap/xu
           path: xu
           ref: ${{ needs.resolve-xu.outputs.sha }}
 
@@ -263,7 +263,7 @@ jobs:
       - name: Checkout Xu compiler
         uses: actions/checkout@v6
         with:
-          repository: xu-language/xu
+          repository: ripetap/xu
           path: xu
           ref: ${{ needs.resolve-xu.outputs.sha }}
 
@@ -398,7 +398,7 @@ jobs:
         run: |
           python3 scripts/resolve_prebuilt_xu.py \
             --fetch \
-            --xu-repo xu-language/xu \
+            --xu-repo ripetap/xu \
             --tag "$PREBUILT_TAG" \
             --target "$XU_BENCH_TARGET" \
             --xu-commit "$XU_COMMIT" \

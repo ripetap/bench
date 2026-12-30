@@ -2,7 +2,7 @@
 
 > **Maintenance Rule**: This file is audited and updated before every release (and whenever new algorithms, papers, protocols, or technical standards are introduced).
 
-The **Xu Benchmarks & Cross-Language Suite** (`github.com/xu-language/bench`) applies standard statistical methodology and canonical benchmark workloads. Third-party benchmark outputs retain their upstream licenses (see [`tests/bench/game/golden/README.md`](tests/bench/game/golden/README.md)).
+The **Xu Benchmarks & Cross-Language Suite** (`github.com/ripetap/bench`) applies standard statistical methodology and canonical benchmark workloads. Third-party benchmark outputs retain their upstream licenses (see [`tests/bench/game/golden/README.md`](tests/bench/game/golden/README.md)).
 
 ## Statistical Methodology
 
