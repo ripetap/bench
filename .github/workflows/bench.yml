@@ -328,7 +328,9 @@ jobs:
             if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
           }
           if [ ! -f "$PCRE2_PREFIX/include/pcre2.h" ]; then
-            curl -fsSL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz -o /tmp/pcre2.tar.gz
+            PCRE2_URL="https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz"
+            curl --ssl-no-revoke --retry 5 --retry-delay 3 --retry-all-errors -fsSL "$PCRE2_URL" -o /tmp/pcre2.tar.gz || \
+              python3 -c "import urllib.request; urllib.request.urlretrieve('$PCRE2_URL', '/tmp/pcre2.tar.gz')"
             rm -rf "$PCRE2_SRC" "$PCRE2_BUILD"
             mkdir -p "$PCRE2_SRC"
             tar -xzf /tmp/pcre2.tar.gz -C "$PCRE2_SRC" --strip-components=1
