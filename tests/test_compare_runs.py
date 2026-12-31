@@ -51,18 +51,55 @@ def test_compare_runs_flags_multi_platform_regression_and_uses_shared_peers(tmp_
         },
     )
 
-    shared, regs = compare_runs.compare_run_dirs(old_dir, new_dir, threshold=0.15, min_platforms=2)
+    shared, geomeans, regs, single_regs = compare_runs.compare_run_dirs(
+        old_dir, new_dir, threshold=0.15, min_platforms=2
+    )
     assert shared == ["linux-arm64", "linux-x64"]
+    assert [g.platform for g in geomeans] == ["linux-arm64", "linux-x64"]
+    for g in geomeans:
+        assert "xu_wall" in g.deltas
+        assert "c_wall" in g.deltas
+        assert "xu/c" in g.deltas
     assert [r.bench for r in regs] == ["loop_x"]
     assert len(regs[0].platforms) == 2
+    assert [r.bench for r in single_regs] == ["single_plat_jitter"]
+    assert len(single_regs[0].platforms) == 1
 
     rc_fail = compare_runs.main(["--old", str(old_dir), "--new", str(new_dir), "--fail"])
     assert rc_fail == 1
 
-    rc_excluded = compare_runs.main(
+    rc_single_still_fails = compare_runs.main(
         ["--old", str(old_dir), "--new", str(new_dir), "--exclude", "loop_x", "--fail"]
     )
-    assert rc_excluded == 0
+    assert rc_single_still_fails == 1
+
+    rc_excluded_both = compare_runs.main(
+        [
+            "--old",
+            str(old_dir),
+            "--new",
+            str(new_dir),
+            "--exclude",
+            "loop_x,single_plat_jitter",
+            "--fail",
+        ]
+    )
+    assert rc_excluded_both == 0
+
+    rc_relaxed_single = compare_runs.main(
+        [
+            "--old",
+            str(old_dir),
+            "--new",
+            str(new_dir),
+            "--exclude",
+            "loop_x",
+            "--single-platform-threshold",
+            "0.6",
+            "--fail",
+        ]
+    )
+    assert rc_relaxed_single == 0
 
 
 def test_compare_runs_includes_cpp_wall_ms_in_native_keys(tmp_path: Path):
@@ -81,5 +118,89 @@ def test_compare_runs_includes_cpp_wall_ms_in_native_keys(tmp_path: Path):
             "linux-arm64": [{"name": "cpp_only", "category": "algo", "xu_wall_ms": 12.5, "cpp_wall_ms": 10.0}],
         },
     )
-    _shared, regs = compare_runs.compare_run_dirs(old_dir, new_dir, threshold=0.15, min_platforms=2)
+    _shared, _geomeans, regs, single_regs = compare_runs.compare_run_dirs(
+        old_dir, new_dir, threshold=0.15, min_platforms=2
+    )
     assert [r.bench for r in regs] == ["cpp_only"]
+    assert single_regs == []
+
+
+def test_compare_runs_loads_benchmarks_all_json_and_tracks_concurrency_go(tmp_path: Path):
+    old_json = tmp_path / "old-all.json"
+    new_json = tmp_path / "new-all.json"
+    old_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "macos-arm64": {
+                        "benches": [
+                            {
+                                "name": "http_concurrent",
+                                "cohort": "concurrency",
+                                "category": "concurrency",
+                                "xu_wall_ms": 100.0,
+                                "go_wall_ms": 100.0,
+                            }
+                        ]
+                    },
+                    "linux-x64": {
+                        "benches": [
+                            {
+                                "name": "http_concurrent",
+                                "cohort": "concurrency",
+                                "category": "concurrency",
+                                "xu_wall_ms": 80.0,
+                                "go_wall_ms": 100.0,
+                            }
+                        ]
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "macos-arm64": {
+                        "benches": [
+                            {
+                                "name": "http_concurrent",
+                                "cohort": "concurrency",
+                                "category": "concurrency",
+                                "xu_wall_ms": 125.0,
+                                "go_wall_ms": 100.0,
+                            }
+                        ]
+                    },
+                    "linux-x64": {
+                        "benches": [
+                            {
+                                "name": "http_concurrent",
+                                "cohort": "concurrency",
+                                "category": "concurrency",
+                                "xu_wall_ms": 100.0,
+                                "go_wall_ms": 100.0,
+                            }
+                        ]
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    shared, geomeans, regs, single_regs = compare_runs.compare_run_dirs(
+        old_json, new_json, threshold=0.15, min_platforms=2
+    )
+    assert shared == ["linux-x64", "macos-arm64"]
+    assert single_regs == []
+    assert len(regs) == 1
+    assert regs[0].bench == "http_concurrent"
+    assert regs[0].baseline == "go"
+    assert len(regs[0].platforms) == 2
+    by_plat = {g.platform: g.deltas for g in geomeans}
+    assert round(by_plat["macos-arm64"]["conc xu/go"], 1) == 25.0
+    assert round(by_plat["linux-x64"]["conc xu/go"], 1) == 25.0
+    assert round(by_plat["macos-arm64"]["go_wall"], 1) == 0.0
