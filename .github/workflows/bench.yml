@@ -50,6 +50,16 @@ on:
         required: false
         default: false
         type: boolean
+      baseline_url:
+        description: 'Optional baseline benchmarks-all.json / website benchmarks.json URL for regression audit'
+        required: false
+        default: 'https://raw.githubusercontent.com/ripetap/website/main/dist/benchmarks.json'
+        type: string
+      fail_on_regression:
+        description: 'Fail the aggregate job if cross-run regression audit flags regressions or severe single-platform alerts'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -571,10 +581,33 @@ jobs:
           print(f"Validated {len(expected)} platforms × {len(cases)} cases from one Xu commit")
           PY
 
+      - name: Run cross-run regression audit against baseline
+        env:
+          BASELINE_URL: ${{ github.event.inputs.baseline_url || 'https://raw.githubusercontent.com/ripetap/website/main/dist/benchmarks.json' }}
+          FAIL_ON_REGRESSION: ${{ github.event.inputs.fail_on_regression || 'false' }}
+        run: |
+          if [ -n "$BASELINE_URL" ] && curl -fsSL "$BASELINE_URL" -o reports/baseline-benchmarks.json; then
+            FLAGS=()
+            if [ "$FAIL_ON_REGRESSION" = "true" ]; then
+              FLAGS+=("--fail-on-regression")
+            fi
+            python3 scripts/compare_runs.py \
+              --old reports/baseline-benchmarks.json \
+              --new reports/benchmarks-all.json \
+              --out reports/regression_report.md \
+              "${FLAGS[@]}"
+          else
+            echo "Baseline unavailable ($BASELINE_URL); skipping cross-run regression audit." > reports/regression_report.md
+          fi
+
       - name: Publish Multi-Arch Step Summary
         run: |
           if [ -f reports/multi_arch_summary.md ]; then
             cat reports/multi_arch_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f reports/regression_report.md ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            cat reports/regression_report.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload merged benchmark-reports-linux-arm64
@@ -626,4 +659,5 @@ jobs:
           path: |
             bench/reports/benchmarks-all.json
             bench/reports/multi_arch_summary.md
+            bench/reports/regression_report.md
           if-no-files-found: error

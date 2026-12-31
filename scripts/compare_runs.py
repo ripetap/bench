@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Compare two downloaded CI benchmark run directories for Xu ratio regressions."""
+"""Compare two benchmark runs (CI directories or benchmarks-all.json) for Xu regressions."""
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
-import sys
 
 NATIVE_KEYS = ("c_wall_ms", "cpp_wall_ms", "rust_wall_ms")
 REPORT_PATTERN = re.compile(r"^benchmark-reports-([a-z0-9_-]+)$")
@@ -16,6 +16,7 @@ REPORT_PATTERN = re.compile(r"^benchmark-reports-([a-z0-9_-]+)$")
 @dataclass(frozen=True)
 class PlatformComparison:
     platform: str
+    baseline: str
     ratio_old: float
     ratio_new: float
     regression_factor: float
@@ -25,6 +26,7 @@ class PlatformComparison:
 class WorkloadRegression:
     bench: str
     category: str
+    baseline: str
     platforms: list[PlatformComparison]
 
     @property
@@ -32,12 +34,40 @@ class WorkloadRegression:
         return max(p.regression_factor for p in self.platforms)
 
 
-def load_run_platforms(run_dir: Path) -> dict[str, dict]:
-    """Load `benchmark-reports-<plat>/benchmarks-<plat>.json` payloads from a run dir."""
-    if not run_dir.is_dir():
-        raise FileNotFoundError(f"Run directory not found: {run_dir}")
-    platforms: dict[str, dict] = {}
-    for entry in sorted(run_dir.iterdir()):
+@dataclass(frozen=True)
+class PlatformGeomeanDelta:
+    platform: str
+    deltas: dict[str, float]
+
+
+def _geomean(values: list[float]) -> float | None:
+    pos = [v for v in values if v > 0 and math.isfinite(v)]
+    if not pos:
+        return None
+    return math.exp(sum(math.log(v) for v in pos) / len(pos))
+
+
+def load_run_platforms(run_path: Path) -> dict[str, dict]:
+    """Load platform benchmark payloads from a JSON file or CI run directory."""
+    if not run_path.exists():
+        raise FileNotFoundError(f"Run path not found: {run_path}")
+    if run_path.is_file():
+        payload = json.loads(run_path.read_text(encoding="utf-8"))
+        if isinstance(payload.get("platforms"), dict):
+            platforms = {
+                pid: pdata
+                for pid, pdata in payload["platforms"].items()
+                if isinstance(pdata, dict) and isinstance(pdata.get("benches"), list)
+            }
+            if platforms:
+                return platforms
+        if isinstance(payload.get("benches"), list):
+            pid = str(payload.get("platform") or run_path.stem)
+            return {pid: payload}
+        raise ValueError(f"Unrecognized benchmark JSON schema in {run_path}")
+
+    platforms = {}
+    for entry in sorted(run_path.iterdir()):
         if not entry.is_dir():
             continue
         m = REPORT_PATTERN.match(entry.name)
@@ -49,8 +79,84 @@ def load_run_platforms(run_dir: Path) -> dict[str, dict]:
             continue
         platforms[pid] = json.loads(json_path.read_text(encoding="utf-8"))
     if not platforms:
-        raise ValueError(f"No benchmark-reports-<plat>/benchmarks-<plat>.json found in {run_dir}")
+        raise ValueError(f"No benchmark-reports-<plat>/benchmarks-<plat>.json found in {run_path}")
     return platforms
+
+
+def _is_concurrency(old_b: dict, new_b: dict) -> bool:
+    cohort = str(new_b.get("cohort") or old_b.get("cohort") or "").lower()
+    cat = str(new_b.get("category") or old_b.get("category") or "").lower()
+    return cohort == "concurrency" or cat == "concurrency"
+
+
+def _compute_platform_geomeans(
+    shared_plats: list[str],
+    old_by_plat: dict[str, dict[str, dict]],
+    new_by_plat: dict[str, dict[str, dict]],
+    excluded: set[str],
+) -> list[PlatformGeomeanDelta]:
+    rows: list[PlatformGeomeanDelta] = []
+    for pid in shared_plats:
+        old_map = old_by_plat[pid]
+        new_map = new_by_plat[pid]
+        common = [k for k in new_map if k in old_map and k not in excluded]
+        buckets: dict[str, tuple[list[float], list[float]]] = {
+            "xu_wall": ([], []),
+            "c_wall": ([], []),
+            "rust_wall": ([], []),
+            "go_wall": ([], []),
+            "xu/c": ([], []),
+            "xu/rust": ([], []),
+            "conc xu/go": ([], []),
+        }
+        for name in common:
+            ob, nb = old_map[name], new_map[name]
+            xo, xn = float(ob.get("xu_wall_ms") or 0), float(nb.get("xu_wall_ms") or 0)
+            if xo <= 0 or xn <= 0:
+                continue
+            buckets["xu_wall"][0].append(xo)
+            buckets["xu_wall"][1].append(xn)
+            for wall_lbl, key, ratio_lbl in (
+                ("c_wall", "c_wall_ms", "xu/c"),
+                ("rust_wall", "rust_wall_ms", "xu/rust"),
+                ("go_wall", "go_wall_ms", "conc xu/go"),
+            ):
+                po, pn = float(ob.get(key) or 0), float(nb.get(key) or 0)
+                if po > 0 and pn > 0:
+                    buckets[wall_lbl][0].append(po)
+                    buckets[wall_lbl][1].append(pn)
+                    if ratio_lbl != "conc xu/go" or _is_concurrency(ob, nb):
+                        buckets[ratio_lbl][0].append(xo / po)
+                        buckets[ratio_lbl][1].append(xn / pn)
+        deltas: dict[str, float] = {}
+        for lbl, (ov, nv) in buckets.items():
+            go, gn = _geomean(ov), _geomean(nv)
+            if go and gn and go > 0:
+                deltas[lbl] = (gn / go - 1.0) * 100.0
+        rows.append(PlatformGeomeanDelta(platform=pid, deltas=deltas))
+    return rows
+
+
+def _compare_pair(
+    old_b: dict,
+    new_b: dict,
+    peer_keys: tuple[str, ...],
+) -> tuple[float, float, float] | None:
+    xu_old = float(old_b.get("xu_wall_ms") or 0)
+    xu_new = float(new_b.get("xu_wall_ms") or 0)
+    if xu_old <= 0 or xu_new <= 0:
+        return None
+    shared_peers = [
+        k for k in peer_keys
+        if float(old_b.get(k) or 0) > 0 and float(new_b.get(k) or 0) > 0
+    ]
+    if not shared_peers:
+        return None
+    best_old = min(float(old_b[k]) for k in shared_peers)
+    best_new = min(float(new_b[k]) for k in shared_peers)
+    ratio_old = xu_old / best_old
+    ratio_new = xu_new / best_new
+    return ratio_old, ratio_new, ratio_new / ratio_old
 
 
 def compare_run_dirs(
@@ -59,9 +165,10 @@ def compare_run_dirs(
     *,
     threshold: float = 0.15,
     min_platforms: int = 2,
+    single_platform_threshold: float = 0.25,
     exclude: set[str] | None = None,
-) -> tuple[list[str], list[WorkloadRegression]]:
-    """Return shared platforms and flagged regressions sorted by severity."""
+) -> tuple[list[str], list[PlatformGeomeanDelta], list[WorkloadRegression], list[WorkloadRegression]]:
+    """Return shared platforms, platform geomean deltas, multi-platform and single-platform regressions."""
     old_plats = load_run_platforms(old_dir)
     new_plats = load_run_platforms(new_dir)
     shared_plats = sorted(set(old_plats) & set(new_plats))
@@ -75,6 +182,7 @@ def compare_run_dirs(
         pid: {b["name"]: b for b in new_plats[pid].get("benches", []) if b.get("name")}
         for pid in shared_plats
     }
+    geomeans = _compute_platform_geomeans(shared_plats, old_by_plat, new_by_plat, excluded)
 
     all_benches: list[str] = []
     seen_benches: set[str] = set()
@@ -87,113 +195,155 @@ def compare_run_dirs(
             if name not in categories and item.get("category"):
                 categories[name] = str(item["category"])
 
-    regressions: list[WorkloadRegression] = []
-    cutoff = 1.0 + threshold
+    multi_regs: list[WorkloadRegression] = []
+    single_regs: list[WorkloadRegression] = []
+    multi_cutoff = 1.0 + threshold
+    single_cutoff = 1.0 + single_platform_threshold
     for bench in all_benches:
         if bench in excluded:
             continue
-        flagged: list[PlatformComparison] = []
-        for pid in shared_plats:
-            old_b = old_by_plat[pid].get(bench)
-            new_b = new_by_plat[pid].get(bench)
-            if not old_b or not new_b:
-                continue
-            xu_old = old_b.get("xu_wall_ms")
-            xu_new = new_b.get("xu_wall_ms")
-            if not xu_old or not xu_new or xu_old <= 0 or xu_new <= 0:
-                continue
-            shared_peers = [
-                k for k in NATIVE_KEYS
-                if (old_b.get(k) or 0) > 0 and (new_b.get(k) or 0) > 0
-            ]
-            if not shared_peers:
-                continue
-            best_old = min(float(old_b[k]) for k in shared_peers)
-            best_new = min(float(new_b[k]) for k in shared_peers)
-            ratio_old = float(xu_old) / best_old
-            ratio_new = float(xu_new) / best_new
-            factor = ratio_new / ratio_old
-            if factor > cutoff:
-                flagged.append(
-                    PlatformComparison(
-                        platform=pid,
-                        ratio_old=ratio_old,
-                        ratio_new=ratio_new,
-                        regression_factor=factor,
-                    )
-                )
-        if len(flagged) >= min_platforms:
-            regressions.append(
-                WorkloadRegression(
-                    bench=bench,
-                    category=categories.get(bench, ""),
-                    platforms=flagged,
-                )
-            )
+        for baseline, peer_keys in (("native", NATIVE_KEYS), ("go", ("go_wall_ms",))):
+            flagged_multi: list[PlatformComparison] = []
+            flagged_single: list[PlatformComparison] = []
+            for pid in shared_plats:
+                old_b = old_by_plat[pid].get(bench)
+                new_b = new_by_plat[pid].get(bench)
+                if not old_b or not new_b:
+                    continue
+                if baseline == "go" and not _is_concurrency(old_b, new_b):
+                    continue
+                res = _compare_pair(old_b, new_b, peer_keys)
+                if res is None:
+                    continue
+                ratio_old, ratio_new, factor = res
+                if factor > multi_cutoff:
+                    flagged_multi.append(PlatformComparison(pid, baseline, ratio_old, ratio_new, factor))
+                if factor > single_cutoff:
+                    flagged_single.append(PlatformComparison(pid, baseline, ratio_old, ratio_new, factor))
+            if len(flagged_multi) >= min_platforms:
+                multi_regs.append(WorkloadRegression(bench, categories.get(bench, ""), baseline, flagged_multi))
+            elif flagged_single:
+                single_regs.append(WorkloadRegression(bench, categories.get(bench, ""), baseline, flagged_single))
 
-    regressions.sort(key=lambda r: (-len(r.platforms), -r.max_factor, r.bench))
-    return shared_plats, regressions
+    multi_regs.sort(key=lambda r: (-len(r.platforms), -r.max_factor, r.bench, r.baseline))
+    single_regs.sort(key=lambda r: (-r.max_factor, -len(r.platforms), r.bench, r.baseline))
+    return shared_plats, geomeans, multi_regs, single_regs
+
+
+def _fmt_pct(val: float | None) -> str:
+    if val is None:
+        return "-"
+    return f"{val:+.1f}%"
 
 
 def format_markdown_report(
     shared_plats: list[str],
+    geomeans: list[PlatformGeomeanDelta],
     regressions: list[WorkloadRegression],
+    single_regressions: list[WorkloadRegression],
     *,
     threshold: float,
     min_platforms: int,
+    single_platform_threshold: float,
 ) -> str:
     lines = [
-        "### Cross-Run Xu/Native Regression Comparison",
+        "### Cross-Run Xu Regression Audit",
         "",
         f"- **Shared platforms ({len(shared_plats)})**: {', '.join(f'`{p}`' for p in shared_plats)}",
-        f"- **Rule**: `(xu_new / best_native_new) / (xu_old / best_native_old) > {1.0 + threshold:.2f}` on at least `{min_platforms}` platform(s)",
+        f"- **Multi-platform rule**: `(xu_new / peer_new) / (xu_old / peer_old) > {1.0 + threshold:.2f}` on at least `{min_platforms}` platform(s) (`peer` = best of C/C++/Rust for all workloads, plus Go for `concurrency` cohort)",
+        f"- **Single-platform alert rule**: `> {1.0 + single_platform_threshold:.2f}` on 1+ platform(s)",
         "",
+        "#### Platform Geomean Delta (new vs old)",
+        "",
+        "| Platform | `xu_wall` | `c_wall` | `rust_wall` | `go_wall` | `xu/c` | `xu/rust` | `conc xu/go` |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    if not regressions:
-        lines.append("No cross-run regressions detected.")
-        return "\n".join(lines)
-
-    lines.append("| Workload | Category | Flagged | Max factor | Platform details (old -> new, factor) |")
-    lines.append("|---|---|---:|---:|---|")
-    for reg in regressions:
-        details = ", ".join(
-            f"`{p.platform}`: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
-            for p in reg.platforms
-        )
+    for g in geomeans:
+        d = g.deltas
         lines.append(
-            f"| `{reg.bench}` | {reg.category or '-'} | {len(reg.platforms)}/{len(shared_plats)} | "
-            f"{reg.max_factor:.2f}x | {details} |"
+            f"| `{g.platform}` | {_fmt_pct(d.get('xu_wall'))} | {_fmt_pct(d.get('c_wall'))} | "
+            f"{_fmt_pct(d.get('rust_wall'))} | {_fmt_pct(d.get('go_wall'))} | "
+            f"{_fmt_pct(d.get('xu/c'))} | {_fmt_pct(d.get('xu/rust'))} | {_fmt_pct(d.get('conc xu/go'))} |"
         )
+
+    lines.append("")
+    lines.append("#### Multi-Platform Regressions")
+    lines.append("")
+    if not regressions:
+        lines.append("No multi-platform regressions detected.")
+    else:
+        lines.append("| Workload | Category | Baseline | Flagged | Max factor | Platform details (old -> new, factor) |")
+        lines.append("|---|---|---|---:|---:|---|")
+        for reg in regressions:
+            details = ", ".join(
+                f"`{p.platform}`: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
+                for p in reg.platforms
+            )
+            lines.append(
+                f"| `{reg.bench}` | {reg.category or '-'} | `{reg.baseline}` | "
+                f"{len(reg.platforms)}/{len(shared_plats)} | {reg.max_factor:.2f}x | {details} |"
+            )
+
+    lines.append("")
+    lines.append("#### Single-Platform Severe Regression Alerts")
+    lines.append("")
+    if not single_regressions:
+        lines.append("No single-platform severe regressions detected.")
+    else:
+        lines.append("| Workload | Category | Baseline | Flagged | Max factor | Platform details (old -> new, factor) |")
+        lines.append("|---|---|---|---:|---:|---|")
+        for reg in single_regressions:
+            details = ", ".join(
+                f"`{p.platform}`: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
+                for p in reg.platforms
+            )
+            lines.append(
+                f"| `{reg.bench}` | {reg.category or '-'} | `{reg.baseline}` | "
+                f"{len(reg.platforms)}/{len(shared_plats)} | {reg.max_factor:.2f}x | {details} |"
+            )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--old", required=True, type=Path, help="Old downloaded CI run directory")
-    ap.add_argument("--new", required=True, type=Path, help="New downloaded CI run directory")
+    ap.add_argument("--old", required=True, type=Path, help="Old CI run directory or benchmarks-all.json")
+    ap.add_argument("--new", required=True, type=Path, help="New CI run directory or benchmarks-all.json")
     ap.add_argument("--threshold", type=float, default=0.15, help="Relative regression threshold (default: 0.15)")
     ap.add_argument("--min-platforms", type=int, default=2, help="Minimum flagged platforms (default: 2)")
+    ap.add_argument(
+        "--single-platform-threshold",
+        type=float,
+        default=0.25,
+        help="Relative severe threshold for single-platform alerts (default: 0.25)",
+    )
     ap.add_argument("--exclude", default="", help="Comma-separated workload names to exclude")
-    ap.add_argument("--fail", action="store_true", help="Exit 1 if any regression is flagged")
+    ap.add_argument("--out", type=Path, default=None, help="Optional file path to write the Markdown report")
+    ap.add_argument("--fail", "--fail-on-regression", dest="fail", action="store_true", help="Exit 1 if any regression or severe alert is flagged")
     args = ap.parse_args(argv)
 
     exclude = {item.strip() for item in args.exclude.split(",") if item.strip()}
-    shared_plats, regressions = compare_run_dirs(
+    shared_plats, geomeans, regressions, single_regressions = compare_run_dirs(
         args.old,
         args.new,
         threshold=args.threshold,
         min_platforms=args.min_platforms,
+        single_platform_threshold=args.single_platform_threshold,
         exclude=exclude,
     )
-    print(
-        format_markdown_report(
-            shared_plats,
-            regressions,
-            threshold=args.threshold,
-            min_platforms=args.min_platforms,
-        )
+    report = format_markdown_report(
+        shared_plats,
+        geomeans,
+        regressions,
+        single_regressions,
+        threshold=args.threshold,
+        min_platforms=args.min_platforms,
+        single_platform_threshold=args.single_platform_threshold,
     )
-    if args.fail and regressions:
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(report + "\n", encoding="utf-8")
+    print(report)
+    if args.fail and (regressions or single_regressions):
         return 1
     return 0
 
