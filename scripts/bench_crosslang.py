@@ -624,6 +624,8 @@ def timed_runs(
         best_w = min(walls)
         med_w = median(walls)
         if med_w < 0.005 or (best_w > 0 and (med_w / best_w) > 1.15):
+            if best_w > 0 and (med_w / best_w) > 1.35:
+                time.sleep(0.05)
             while len(walls) < adaptive_max_iters:
                 w, r, c, text = _run_sample()
                 walls.append(w)

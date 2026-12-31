@@ -463,6 +463,7 @@ jobs:
             --xu "$XU_BIN" \
             --shard "$SHARD_SPEC" \
             --shard-platform "${{ matrix.platform_id }}" \
+            --adaptive-max-iters 15 \
             --out reports/crosslang.txt \
             "${BENCH_FLAGS[@]}"
 
