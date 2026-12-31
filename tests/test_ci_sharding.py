@@ -131,14 +131,22 @@ class TestShardPartitioning(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 suite.parse_shard(bad)
 
+    def test_shard_timings_cover_registry_and_validate_platform(self) -> None:
+        canonical = {b.name for b in suite.BENCHES}
+        timings = suite.load_shard_timings()
+        for pid in suite.KNOWN_SHARD_PLATFORMS:
+            self.assertEqual(set(timings[pid].keys()), canonical, pid)
+            self.assertTrue(all(isinstance(v, int) and v >= 1 for v in timings[pid].values()), pid)
+        self.assertEqual(set(timings["posix_avg"].keys()), canonical)
+        with self.assertRaisesRegex(ValueError, "unknown shard platform"):
+            suite.partition_shards(list(suite.BENCHES), 1, platform="invalid-os")
+        with self.assertRaisesRegex(ValueError, "unknown shard platform"):
+            suite.bench_shard_weight(suite.BENCHES[0], platform="invalid-os")
+
     def test_partition_covers_registry_with_order_and_balance(self) -> None:
         canonical = [b.name for b in suite.BENCHES]
         pos = {name: i for i, name in enumerate(canonical)}
-        heavy_aes = {
-            "aes128_encrypt", "aes128_decrypt",
-            "aes192_encrypt", "aes192_decrypt",
-            "aes256_encrypt", "aes256_decrypt",
-        }
+        cargo_benches = set(suite.CARGO_REGEX_BENCHES)
 
         for total in (1, 2, 3, 4):
             buckets = suite.partition_shards(list(suite.BENCHES), total)
@@ -152,16 +160,37 @@ class TestShardPartitioning(unittest.TestCase):
                     bucket,
                     suite.select_shard(list(suite.BENCHES), idx, total),
                 )
-                # Canonical relative order is preserved inside each bucket.
                 indices = [pos[b.name] for b in bucket]
                 self.assertEqual(indices, sorted(indices))
             if total >= 2:
                 loads = [sum(suite.bench_shard_weight(b) for b in bucket) for bucket in buckets]
-                self.assertLessEqual(max(loads) - min(loads), 8, f"unbalanced loads for N={total}: {loads}")
-            if total >= 3:
-                for bucket in buckets:
-                    aes_count = sum(1 for b in bucket if b.name in heavy_aes)
-                    self.assertLessEqual(aes_count, 3)
+                self.assertLessEqual(max(loads) - min(loads), 50, f"unbalanced loads for N={total}: {loads}")
+                cargo_hits = [sum(1 for b in bucket if b.name in cargo_benches) for bucket in buckets]
+                self.assertEqual(max(cargo_hits), len(cargo_benches))
+                self.assertEqual(sum(1 for h in cargo_hits if h > 0), 1)
+
+        for pid in suite.KNOWN_SHARD_PLATFORMS:
+            total = summary.PLATFORM_BY_ID[pid]["auto_shards"]
+            buckets = suite.partition_shards(list(suite.BENCHES), total, platform=pid)
+            self.assertEqual(len(buckets), total)
+            merged_names = [b.name for bucket in buckets for b in bucket]
+            self.assertEqual(set(merged_names), set(canonical))
+            if total >= 2:
+                cargo_hits = [sum(1 for b in bucket if b.name in cargo_benches) for bucket in buckets]
+                self.assertEqual(max(cargo_hits), len(cargo_benches), pid)
+            if pid.startswith("windows-") and total == 4:
+                http_bkts = [b for b in buckets if any(x.name == "http_concurrent" for x in b)]
+                self.assertEqual(len(http_bkts), 1, pid)
+                self.assertEqual([x.name for x in http_bkts[0]], ["http_concurrent"], pid)
+                other_loads = [
+                    sum(suite.bench_shard_weight(x, platform=pid) for x in b)
+                    for b in buckets
+                    if b is not http_bkts[0]
+                ]
+                self.assertLessEqual(max(other_loads) - min(other_loads), 60, f"{pid}: {other_loads}")
+            elif total >= 2:
+                loads = [sum(suite.bench_shard_weight(x, platform=pid) for x in b) for b in buckets]
+                self.assertLessEqual(max(loads) - min(loads), 50, f"{pid}: {loads}")
 
 
 class TestMatrixPlanner(unittest.TestCase):
@@ -169,14 +198,14 @@ class TestMatrixPlanner(unittest.TestCase):
         plan = summary.plan_ci_matrix(mode="full", benches="", shards="auto")
         self.assertTrue(plan["expect_full_registry"])
         self.assertEqual(len(plan["build_matrix"]["include"]), 6)
-        self.assertEqual(len(plan["bench_matrix"]["include"]), 20)
+        self.assertEqual(len(plan["bench_matrix"]["include"]), 19)
         self.assertEqual(
             plan["platform_shards"],
             {
                 "linux-arm64": 3,
-                "linux-x64": 4,
-                "macos-arm64": 2,
-                "macos-x64": 3,
+                "linux-x64": 3,
+                "macos-arm64": 1,
+                "macos-x64": 4,
                 "windows-x64": 4,
                 "windows-arm64": 4,
             },
@@ -215,7 +244,7 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
             out_root = root / "all-reports"
 
             for pid, total in plan["platform_shards"].items():
-                buckets = suite.partition_shards(list(suite.BENCHES), total)
+                buckets = suite.partition_shards(list(suite.BENCHES), total, platform=pid)
                 identity = _make_identity(pid)
                 rss = "linux-post-exec-vmhwm-v1" if pid.startswith("linux-") else "wait4"
                 for idx, bucket in enumerate(buckets, start=1):
@@ -341,7 +370,7 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
             out_root = root / "all-reports"
 
             for pid, total in plan["platform_shards"].items():
-                buckets = suite.partition_shards(list(suite.BENCHES), total)
+                buckets = suite.partition_shards(list(suite.BENCHES), total, platform=pid)
                 identity = _make_identity(pid)
                 rss = "linux-post-exec-vmhwm-v1" if pid.startswith("linux-") else "wait4"
                 for idx, bucket in enumerate(buckets, start=1):
@@ -404,6 +433,7 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
             "aggregate:",
             "--plan-ci-matrix",
             "--shard",
+            "--shard-platform",
             "--merge-shards-root",
             'chmod +x "$XU_BIN"',
             "xu-compiler-${{ matrix.platform_id }}",

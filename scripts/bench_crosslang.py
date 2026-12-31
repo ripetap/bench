@@ -843,10 +843,62 @@ SHARD_WEIGHTS: dict[str, int] = {
 }
 
 
-def bench_shard_weight(bench: Bench) -> int:
-    """Return estimated relative CI cost for balanced shard packing."""
+SHARD_TIMINGS_PATH = BENCH_ROOT / "scripts" / "shard_timings.json"
+KNOWN_SHARD_PLATFORMS = (
+    "linux-x64",
+    "linux-arm64",
+    "macos-arm64",
+    "macos-x64",
+    "windows-x64",
+    "windows-arm64",
+)
+POSIX_SHARD_PLATFORMS = ("linux-x64", "linux-arm64", "macos-arm64", "macos-x64")
+CARGO_REGEX_AFFINITY_SAVINGS_S = 35
+
+
+def _validate_shard_platform(platform: str | None) -> None:
+    if platform is not None and platform not in KNOWN_SHARD_PLATFORMS:
+        raise ValueError(
+            f"unknown shard platform {platform!r}; expected one of {KNOWN_SHARD_PLATFORMS}"
+        )
+
+
+@functools.lru_cache(maxsize=1)
+def load_shard_timings() -> dict[str, dict[str, int]]:
+    """Load per-platform empirical CI seconds plus a POSIX average profile."""
+    if not SHARD_TIMINGS_PATH.is_file():
+        return {"posix_avg": {}, **{p: {} for p in KNOWN_SHARD_PLATFORMS}}
+    payload = json.loads(SHARD_TIMINGS_PATH.read_text(encoding="utf-8"))
+    raw_platforms = payload.get("platforms", {})
+    out: dict[str, dict[str, int]] = {}
+    for p in KNOWN_SHARD_PLATFORMS:
+        pmap = raw_platforms.get(p, {})
+        out[p] = {k: max(1, int(v)) for k, v in pmap.items()}
+    posix_names: set[str] = set()
+    for p in POSIX_SHARD_PLATFORMS:
+        posix_names.update(out[p].keys())
+    posix_avg: dict[str, int] = {}
+    for bn in posix_names:
+        vals = [out[p][bn] for p in POSIX_SHARD_PLATFORMS if bn in out[p]]
+        if vals:
+            posix_avg[bn] = max(1, int(round(sum(vals) / len(vals))))
+    out["posix_avg"] = posix_avg
+    return out
+
+
+def bench_shard_weight(bench: Bench, platform: str | None = None) -> int:
+    """Return empirical CI cost in seconds (with static fallback for unmeasured benches)."""
+    _validate_shard_platform(platform)
+    timings = load_shard_timings()
+    profile = platform if platform is not None else "posix_avg"
+    measured = timings.get(profile, {}).get(bench.name)
+    if measured is not None:
+        return measured
     extra = SHARD_WEIGHTS.get(bench.name, 1 if bench.xu_opt_matrix else 0)
-    return SHARD_BASE_WEIGHT + extra
+    fallback = (SHARD_BASE_WEIGHT + extra) * 4
+    if (platform or "").startswith("windows-") and bench.loopback_connections > 0:
+        fallback += 1800
+    return fallback
 
 
 def parse_shard(spec: str) -> tuple[int, int]:
@@ -974,30 +1026,53 @@ def binary_text_bytes(path: Path) -> int:
     return 0
 
 
-def partition_shards(benches: list[Bench], total: int) -> list[list[Bench]]:
-    """Deterministically partition benches into `total` cost-balanced shards via LPT."""
+def partition_shards(
+    benches: list[Bench],
+    total: int,
+    *,
+    platform: str | None = None,
+) -> list[list[Bench]]:
+    """Deterministically partition benches into `total` time-balanced shards via LPT."""
     if total < 1:
         raise ValueError(f"shard total must be >= 1, got {total}")
+    _validate_shard_platform(platform)
     if total == 1:
         return [list(benches)]
     pos = {b.name: i for i, b in enumerate(benches)}
-    ordered = sorted(benches, key=lambda b: (-bench_shard_weight(b), pos[b.name]))
+    cargo_group = [b for b in benches if b.name in CARGO_REGEX_BENCHES]
+    co_locate_cargo = len(cargo_group) >= 2
+    items: list[tuple[int, list[Bench]]] = []
+    for bench in benches:
+        if co_locate_cargo and bench.name in CARGO_REGEX_BENCHES:
+            if bench.name == cargo_group[0].name:
+                combined = sum(bench_shard_weight(x, platform) for x in cargo_group)
+                eff = max(1, combined - CARGO_REGEX_AFFINITY_SAVINGS_S)
+                items.append((eff, list(cargo_group)))
+            continue
+        items.append((bench_shard_weight(bench, platform), [bench]))
+    items.sort(key=lambda item: (-item[0], pos[item[1][0].name]))
     loads = [0] * total
     buckets: list[list[Bench]] = [[] for _ in range(total)]
-    for bench in ordered:
+    for weight, group in items:
         idx = min(range(total), key=lambda i: (loads[i], len(buckets[i]), i))
-        buckets[idx].append(bench)
-        loads[idx] += bench_shard_weight(bench)
+        buckets[idx].extend(group)
+        loads[idx] += weight
     for bucket in buckets:
         bucket.sort(key=lambda b: pos[b.name])
     return buckets
 
 
-def select_shard(benches: list[Bench], index: int, total: int) -> list[Bench]:
+def select_shard(
+    benches: list[Bench],
+    index: int,
+    total: int,
+    *,
+    platform: str | None = None,
+) -> list[Bench]:
     """Select 1-based shard `index` out of `total` partitions."""
     if total < 1 or index < 1 or index > total:
         raise ValueError(f"shard {index}/{total} out of range")
-    return partition_shards(benches, total)[index - 1]
+    return partition_shards(benches, total, platform=platform)[index - 1]
 
 
 def collect_host_metadata() -> dict[str, object]:
@@ -1121,7 +1196,13 @@ def main():
     ap.add_argument(
         "--shard",
         default=None,
-        help="run 1-based shard k/N using cost-balanced partitioning",
+        help="run 1-based shard k/N using empirical time-balanced partitioning",
+    )
+    ap.add_argument(
+        "--shard-platform",
+        default=None,
+        choices=list(KNOWN_SHARD_PLATFORMS),
+        help="target platform ID for per-platform empirical shard timings",
     )
     ap.add_argument(
         "--max-text-kib",
@@ -1150,13 +1231,13 @@ def main():
     selected = parse_benches(args.benches)
     if shard_spec is not None:
         shard_index, shard_total = shard_spec
-        selected = select_shard(selected, shard_index, shard_total)
+        selected = select_shard(selected, shard_index, shard_total, platform=args.shard_platform)
         if not args.benches and not args.list:
             selected = interleave_loopback_benches(selected)
 
     if args.list:
         if shard_spec is not None:
-            total_w = sum(bench_shard_weight(b) for b in selected)
+            total_w = sum(bench_shard_weight(b, args.shard_platform) for b in selected)
             print(f"# shard {shard_spec[0]}/{shard_spec[1]}: {len(selected)} benches, total_weight={total_w}")
         listed = selected if (args.benches or shard_spec is not None) else BENCHES
         print(f"{'bench':<16} {'langs':<22} face")

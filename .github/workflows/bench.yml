@@ -20,7 +20,7 @@ on:
         required: false
         default: ''
       shards:
-        description: 'Sharding strategy: auto (wall-clock optimal 20-job split) or 1 (unsharded)'
+        description: 'Sharding strategy: auto (empirical time-balanced 19-job split) or 1 (unsharded)'
         required: true
         default: 'auto'
         type: choice
@@ -462,6 +462,7 @@ jobs:
           python3 scripts/bench_crosslang.py \
             --xu "$XU_BIN" \
             --shard "$SHARD_SPEC" \
+            --shard-platform "${{ matrix.platform_id }}" \
             --out reports/crosslang.txt \
             "${BENCH_FLAGS[@]}"
 

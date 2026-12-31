@@ -295,8 +295,8 @@ def compute_cohort_summary(benches: list[dict]) -> dict:
         },
     }
 
-# Single source of truth for the 6 CI platforms and wall-clock-optimal shard split:
-# 20 total concurrent bench jobs (GitHub Actions cap) with 5 macOS jobs (2+3, macOS cap).
+# Single source of truth for the 6 CI platforms and empirical time-balanced shard split:
+# 19 total concurrent bench jobs (within 20-job cap) with 5 macOS jobs (1+4, macOS cap).
 PLATFORM_SPECS: tuple[dict, ...] = (
     {
         "name": "Linux ARM64",
@@ -314,7 +314,7 @@ PLATFORM_SPECS: tuple[dict, ...] = (
         "target": "linux-x64",
         "os_name": "Linux",
         "arch_name": "x86_64",
-        "auto_shards": 4,
+        "auto_shards": 3,
     },
     {
         "name": "macOS ARM64 (Apple Silicon)",
@@ -323,7 +323,7 @@ PLATFORM_SPECS: tuple[dict, ...] = (
         "target": "macos-arm64",
         "os_name": "macOS",
         "arch_name": "arm64",
-        "auto_shards": 2,
+        "auto_shards": 1,
     },
     {
         "name": "macOS x86_64 (Intel)",
@@ -332,7 +332,7 @@ PLATFORM_SPECS: tuple[dict, ...] = (
         "target": "macos-x64",
         "os_name": "macOS",
         "arch_name": "x86_64",
-        "auto_shards": 3,
+        "auto_shards": 4,
     },
     {
         "name": "Windows x86_64",
