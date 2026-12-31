@@ -53,7 +53,7 @@ on:
       baseline_url:
         description: 'Optional baseline benchmarks-all.json / website benchmarks.json URL for regression audit'
         required: false
-        default: 'https://raw.githubusercontent.com/ripetap/website/main/dist/benchmarks.json'
+        default: 'https://raw.githubusercontent.com/ripetap/website/main/www/benchmarks.json'
         type: string
       fail_on_regression:
         description: 'Fail the aggregate job if cross-run regression audit flags regressions or severe single-platform alerts'
@@ -583,7 +583,7 @@ jobs:
 
       - name: Run cross-run regression audit against baseline
         env:
-          BASELINE_URL: ${{ github.event.inputs.baseline_url || 'https://raw.githubusercontent.com/ripetap/website/main/dist/benchmarks.json' }}
+          BASELINE_URL: ${{ github.event.inputs.baseline_url || 'https://raw.githubusercontent.com/ripetap/website/main/www/benchmarks.json' }}
           FAIL_ON_REGRESSION: ${{ github.event.inputs.fail_on_regression || 'false' }}
         run: |
           if [ -n "$BASELINE_URL" ] && curl -fsSL "$BASELINE_URL" -o reports/baseline-benchmarks.json; then
