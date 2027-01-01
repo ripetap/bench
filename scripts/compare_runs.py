@@ -236,6 +236,63 @@ def _fmt_pct(val: float | None) -> str:
     return f"{val:+.1f}%"
 
 
+def _extract_hosts(pdata: dict) -> list[dict]:
+    meta = pdata.get("metadata") if isinstance(pdata.get("metadata"), dict) else pdata
+    hosts = meta.get("hosts")
+    if isinstance(hosts, list) and hosts:
+        return [h for h in hosts if isinstance(h, dict)]
+    host = meta.get("host")
+    if isinstance(host, dict):
+        return [host]
+    return []
+
+
+def _fmt_host(host: dict) -> str:
+    cpu = str(host.get("cpu_model") or "unknown")
+    cpus = host.get("logical_cpus")
+    if isinstance(cpus, int) and cpus > 0:
+        return f"{cpu} ({cpus}c)"
+    return cpu
+
+
+def _fmt_host_list(hosts: list[dict]) -> str:
+    seen: list[str] = []
+    for h in hosts:
+        label = _fmt_host(h)
+        if label not in seen:
+            seen.append(label)
+    return " / ".join(seen) if seen else "unknown"
+
+
+def collect_host_drift(old_dir: Path, new_dir: Path, shared_plats: list[str] | None = None) -> list[str]:
+    """Return human-readable host drift or heterogeneous-shard notices per shared platform."""
+    old_plats = load_run_platforms(old_dir)
+    new_plats = load_run_platforms(new_dir)
+    plats = shared_plats if shared_plats is not None else sorted(set(old_plats) & set(new_plats))
+    notes: list[str] = []
+    for pid in plats:
+        old_hosts = _extract_hosts(old_plats.get(pid, {}))
+        new_hosts = _extract_hosts(new_plats.get(pid, {}))
+        old_sig = {
+            (str(h.get("cpu_model") or "unknown"), int(h.get("logical_cpus") or 0))
+            for h in old_hosts
+        }
+        new_sig = {
+            (str(h.get("cpu_model") or "unknown"), int(h.get("logical_cpus") or 0))
+            for h in new_hosts
+        }
+        parts: list[str] = []
+        if old_sig and new_sig and old_sig != new_sig:
+            parts.append(f"host changed: `{_fmt_host_list(old_hosts)}` -> `{_fmt_host_list(new_hosts)}`")
+        if len(new_sig) > 1:
+            parts.append(f"heterogeneous shards in new run: `{_fmt_host_list(new_hosts)}`")
+        if len(old_sig) > 1:
+            parts.append(f"heterogeneous shards in old run: `{_fmt_host_list(old_hosts)}`")
+        if parts:
+            notes.append(f"- `{pid}`: {'; '.join(parts)}")
+    return notes
+
+
 def format_markdown_report(
     shared_plats: list[str],
     geomeans: list[PlatformGeomeanDelta],
@@ -245,6 +302,7 @@ def format_markdown_report(
     threshold: float,
     min_platforms: int,
     single_platform_threshold: float,
+    host_drift: list[str] | None = None,
 ) -> str:
     lines = [
         "### Cross-Run Xu Regression Audit",
@@ -252,12 +310,16 @@ def format_markdown_report(
         f"- **Shared platforms ({len(shared_plats)})**: {', '.join(f'`{p}`' for p in shared_plats)}",
         f"- **Multi-platform rule**: `(xu_new / peer_new) / (xu_old / peer_old) > {1.0 + threshold:.2f}` on at least `{min_platforms}` platform(s) (`peer` = best of C/C++/Rust for all workloads, plus Go for `concurrency` cohort)",
         f"- **Single-platform alert rule**: `> {1.0 + single_platform_threshold:.2f}` on 1+ platform(s)",
+    ]
+    if host_drift:
+        lines.extend(["", "#### Host / Shard Drift Notes", "", *host_drift])
+    lines.extend([
         "",
         "#### Platform Geomean Delta (new vs old)",
         "",
         "| Platform | `xu_wall` | `c_wall` | `rust_wall` | `go_wall` | `xu/c` | `xu/rust` | `conc xu/go` |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    ])
     for g in geomeans:
         d = g.deltas
         lines.append(
@@ -330,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         single_platform_threshold=args.single_platform_threshold,
         exclude=exclude,
     )
+    host_drift = collect_host_drift(args.old, args.new, shared_plats)
     report = format_markdown_report(
         shared_plats,
         geomeans,
@@ -338,6 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         threshold=args.threshold,
         min_platforms=args.min_platforms,
         single_platform_threshold=args.single_platform_threshold,
+        host_drift=host_drift,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

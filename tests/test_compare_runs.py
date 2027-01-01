@@ -204,3 +204,70 @@ def test_compare_runs_loads_benchmarks_all_json_and_tracks_concurrency_go(tmp_pa
     assert round(by_plat["macos-arm64"]["conc xu/go"], 1) == 25.0
     assert round(by_plat["linux-x64"]["conc xu/go"], 1) == 25.0
     assert round(by_plat["macos-arm64"]["go_wall"], 1) == 0.0
+
+
+def test_compare_runs_reports_host_drift_and_heterogeneous_shards(tmp_path: Path):
+    old_json = tmp_path / "old-hosts.json"
+    new_json = tmp_path / "new-hosts.json"
+    h_m2 = {"cpu_model": "Apple M2 Pro (Virtual)", "logical_cpus": 5}
+    h_m1 = {"cpu_model": "Apple M1 (Virtual)", "logical_cpus": 3}
+    h_7763 = {"cpu_model": "AMD EPYC 7763", "logical_cpus": 4}
+    h_9v74 = {"cpu_model": "AMD EPYC 9V74", "logical_cpus": 4}
+    old_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    # Nested metadata.hosts schema (benchmarks-all.json)
+                    "macos-arm64": {
+                        "metadata": {"host": h_m2, "hosts": [h_m2]},
+                        "benches": [{"name": "a", "xu_wall_ms": 10.0, "c_wall_ms": 10.0}],
+                    },
+                    # Flattened hosts schema (website/www/benchmarks.json)
+                    "linux-x64": {
+                        "host": h_7763,
+                        "hosts": [h_7763],
+                        "benches": [{"name": "a", "xu_wall_ms": 10.0, "c_wall_ms": 10.0}],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "macos-arm64": {
+                        "metadata": {"host": h_m1, "hosts": [h_m1]},
+                        "benches": [{"name": "a", "xu_wall_ms": 11.0, "c_wall_ms": 11.0}],
+                    },
+                    "linux-x64": {
+                        "host": h_7763,
+                        "hosts": [h_7763, h_9v74],
+                        "benches": [{"name": "a", "xu_wall_ms": 10.0, "c_wall_ms": 10.0}],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    notes = compare_runs.collect_host_drift(old_json, new_json)
+    assert len(notes) == 2
+    by_text = "\n".join(notes)
+    assert "Apple M2 Pro (Virtual) (5c)" in by_text
+    assert "Apple M1 (Virtual) (3c)" in by_text
+    assert "heterogeneous shards in new run" in by_text
+    assert "AMD EPYC 9V74 (4c)" in by_text
+
+    report = compare_runs.format_markdown_report(
+        ["linux-x64", "macos-arm64"],
+        [],
+        [],
+        [],
+        threshold=0.15,
+        min_platforms=2,
+        single_platform_threshold=0.25,
+        host_drift=notes,
+    )
+    assert "#### Host / Shard Drift Notes" in report
+    assert "AMD EPYC 9V74 (4c)" in report
