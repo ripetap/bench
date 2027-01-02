@@ -204,8 +204,8 @@ class TestMatrixPlanner(unittest.TestCase):
             {
                 "linux-arm64": 3,
                 "linux-x64": 3,
-                "macos-arm64": 1,
-                "macos-x64": 4,
+                "macos-arm64": 2,
+                "macos-x64": 3,
                 "windows-x64": 4,
                 "windows-arm64": 4,
             },
@@ -268,6 +268,13 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
             for pid, payload in merged.items():
                 self.assertEqual(payload["metadata"]["total_benches"], len(canonical))
                 self.assertEqual([b["name"] for b in payload["benches"]], canonical)
+                shards_meta = payload["metadata"].get("shards")
+                self.assertIsInstance(shards_meta, list)
+                self.assertEqual(len(shards_meta), plan["platform_shards"][pid])
+                self.assertEqual(
+                    set(name for s in shards_meta for name in s["benches"]),
+                    set(canonical),
+                )
                 pdir = out_root / f"benchmark-reports-{pid}"
                 for fname in ("crosslang.txt", f"benchmarks-{pid}.json", "github_summary.md", "compiler-identity.json"):
                     self.assertTrue((pdir / fname).is_file(), f"missing {fname} for {pid}")
@@ -284,6 +291,8 @@ class TestShardMergeAndImportCompatibility(unittest.TestCase):
                     imported = mod.load(out_root, "0.14.1", "a" * 40, "12345678", "2026-11-26", bench_root=ROOT)
                 self.assertEqual(imported["metadata"]["total_benches"], len(canonical))
                 self.assertEqual(len(imported["platforms"]), 6)
+                for pid, total in plan["platform_shards"].items():
+                    self.assertEqual(len(imported["platforms"][pid]["shards"]), total)
 
     def test_merge_preserves_failure_records_and_rejects_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -271,3 +271,85 @@ def test_compare_runs_reports_host_drift_and_heterogeneous_shards(tmp_path: Path
     )
     assert "#### Host / Shard Drift Notes" in report
     assert "AMD EPYC 9V74 (4c)" in report
+
+
+def test_compare_runs_annotates_per_shard_host_attribution(tmp_path: Path):
+    old_json = tmp_path / "old-shards.json"
+    new_json = tmp_path / "new-shards.json"
+    h_7763 = {"cpu_model": "AMD EPYC 7763", "logical_cpus": 4}
+    h_9v74 = {"cpu_model": "AMD EPYC 9V74", "logical_cpus": 4}
+    old_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "linux-x64": {
+                        "metadata": {
+                            "hosts": [h_7763],
+                            "shards": [
+                                {"shard": 1, "shard_total": 3, "host": h_7763, "benches": ["bench_a"]},
+                                {"shard": 2, "shard_total": 3, "host": h_7763, "benches": ["bench_b"]},
+                            ],
+                        },
+                        "benches": [
+                            {"name": "bench_a", "category": "algo", "xu_wall_ms": 10.0, "c_wall_ms": 10.0},
+                            {"name": "bench_b", "category": "algo", "xu_wall_ms": 10.0, "c_wall_ms": 10.0},
+                        ],
+                    },
+                    # Legacy platform without shards metadata remains compatible.
+                    "linux-arm64": {
+                        "benches": [
+                            {"name": "bench_a", "category": "algo", "xu_wall_ms": 10.0, "c_wall_ms": 10.0},
+                        ]
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "linux-x64": {
+                        "metadata": {
+                            "hosts": [h_7763, h_9v74],
+                            "shards": [
+                                {"shard": 1, "shard_total": 3, "host": h_9v74, "benches": ["bench_a"]},
+                                {"shard": 2, "shard_total": 3, "host": h_7763, "benches": ["bench_b"]},
+                            ],
+                        },
+                        "benches": [
+                            {"name": "bench_a", "category": "algo", "xu_wall_ms": 14.0, "c_wall_ms": 10.0},
+                            {"name": "bench_b", "category": "algo", "xu_wall_ms": 10.0, "c_wall_ms": 10.0},
+                        ],
+                    },
+                    "linux-arm64": {
+                        "benches": [
+                            {"name": "bench_a", "category": "algo", "xu_wall_ms": 13.0, "c_wall_ms": 10.0},
+                        ]
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    shared, geomeans, regs, single_regs = compare_runs.compare_run_dirs(
+        old_json, new_json, threshold=0.15, min_platforms=2
+    )
+    shard_notes = compare_runs.collect_bench_shard_notes(old_json, new_json, shared)
+    assert shard_notes[("linux-x64", "bench_a")] == "S1/3 AMD EPYC 7763 (4c) -> S1/3 AMD EPYC 9V74 (4c)"
+    assert shard_notes[("linux-x64", "bench_b")] == "S2/3 AMD EPYC 7763 (4c)"
+    assert ("linux-arm64", "bench_a") not in shard_notes
+    report = compare_runs.format_markdown_report(
+        shared,
+        geomeans,
+        regs,
+        single_regs,
+        threshold=0.15,
+        min_platforms=2,
+        single_platform_threshold=0.25,
+        bench_shard_notes=shard_notes,
+    )
+    assert "`linux-x64` [S1/3 AMD EPYC 7763 (4c) -> S1/3 AMD EPYC 9V74 (4c)]" in report
+    assert "`linux-arm64`: 1.00x -> 1.30x" in report
+

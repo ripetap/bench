@@ -293,6 +293,74 @@ def collect_host_drift(old_dir: Path, new_dir: Path, shared_plats: list[str] | N
     return notes
 
 
+def _extract_bench_shards(pdata: dict) -> dict[str, tuple[int, int, dict | None]]:
+    meta = pdata.get("metadata") if isinstance(pdata.get("metadata"), dict) else pdata
+    shards = meta.get("shards")
+    out: dict[str, tuple[int, int, dict | None]] = {}
+    if not isinstance(shards, list):
+        return out
+    for entry in shards:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("shard")
+        total = entry.get("shard_total")
+        benches = entry.get("benches")
+        host = entry.get("host") if isinstance(entry.get("host"), dict) else None
+        if not isinstance(idx, int) or not isinstance(total, int) or not isinstance(benches, list):
+            continue
+        for name in benches:
+            if isinstance(name, str) and name:
+                out[name] = (idx, total, host)
+    return out
+
+
+def collect_bench_shard_notes(
+    old_dir: Path, new_dir: Path, shared_plats: list[str] | None = None
+) -> dict[tuple[str, str], str]:
+    """Return per-(platform, bench) shard/CPU attribution tags when drift or heterogeneity exists."""
+    old_plats = load_run_platforms(old_dir)
+    new_plats = load_run_platforms(new_dir)
+    plats = shared_plats if shared_plats is not None else sorted(set(old_plats) & set(new_plats))
+    notes: dict[tuple[str, str], str] = {}
+    for pid in plats:
+        old_hosts = _extract_hosts(old_plats.get(pid, {}))
+        new_hosts = _extract_hosts(new_plats.get(pid, {}))
+        old_sig = {
+            (str(h.get("cpu_model") or "unknown"), int(h.get("logical_cpus") or 0))
+            for h in old_hosts
+        }
+        new_sig = {
+            (str(h.get("cpu_model") or "unknown"), int(h.get("logical_cpus") or 0))
+            for h in new_hosts
+        }
+        has_drift = bool(old_sig and new_sig and old_sig != new_sig)
+        has_hetero = len(old_sig) > 1 or len(new_sig) > 1
+        if not (has_drift or has_hetero):
+            continue
+        old_shards = _extract_bench_shards(old_plats.get(pid, {}))
+        new_shards = _extract_bench_shards(new_plats.get(pid, {}))
+        for bench in set(old_shards) | set(new_shards):
+            o_info = old_shards.get(bench)
+            n_info = new_shards.get(bench)
+            o_host = o_info[2] if o_info is not None else None
+            n_host = n_info[2] if n_info is not None else None
+            if o_info is not None and n_info is not None and o_host is not None and n_host is not None:
+                o_s = (str(o_host.get("cpu_model") or "unknown"), int(o_host.get("logical_cpus") or 0))
+                n_s = (str(n_host.get("cpu_model") or "unknown"), int(n_host.get("logical_cpus") or 0))
+                if o_s != n_s:
+                    notes[(pid, bench)] = f"S{o_info[0]}/{o_info[1]} {_fmt_host(o_host)} -> S{n_info[0]}/{n_info[1]} {_fmt_host(n_host)}"
+                    continue
+            if n_info is not None and n_host is not None:
+                notes[(pid, bench)] = f"S{n_info[0]}/{n_info[1]} {_fmt_host(n_host)}"
+    return notes
+
+
+def _format_platform_detail(p: PlatformComparison, bench: str, bench_shard_notes: dict[tuple[str, str], str] | None) -> str:
+    note = bench_shard_notes.get((p.platform, bench)) if bench_shard_notes else None
+    tag = f" [{note}]" if note else ""
+    return f"`{p.platform}`{tag}: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
+
+
 def format_markdown_report(
     shared_plats: list[str],
     geomeans: list[PlatformGeomeanDelta],
@@ -303,6 +371,7 @@ def format_markdown_report(
     min_platforms: int,
     single_platform_threshold: float,
     host_drift: list[str] | None = None,
+    bench_shard_notes: dict[tuple[str, str], str] | None = None,
 ) -> str:
     lines = [
         "### Cross-Run Xu Regression Audit",
@@ -338,7 +407,7 @@ def format_markdown_report(
         lines.append("|---|---|---|---:|---:|---|")
         for reg in regressions:
             details = ", ".join(
-                f"`{p.platform}`: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
+                _format_platform_detail(p, reg.bench, bench_shard_notes)
                 for p in reg.platforms
             )
             lines.append(
@@ -356,7 +425,7 @@ def format_markdown_report(
         lines.append("|---|---|---|---:|---:|---|")
         for reg in single_regressions:
             details = ", ".join(
-                f"`{p.platform}`: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
+                _format_platform_detail(p, reg.bench, bench_shard_notes)
                 for p in reg.platforms
             )
             lines.append(
@@ -393,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude=exclude,
     )
     host_drift = collect_host_drift(args.old, args.new, shared_plats)
+    bench_shard_notes = collect_bench_shard_notes(args.old, args.new, shared_plats)
     report = format_markdown_report(
         shared_plats,
         geomeans,
@@ -402,6 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         min_platforms=args.min_platforms,
         single_platform_threshold=args.single_platform_threshold,
         host_drift=host_drift,
+        bench_shard_notes=bench_shard_notes,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

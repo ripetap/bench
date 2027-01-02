@@ -296,7 +296,7 @@ def compute_cohort_summary(benches: list[dict]) -> dict:
     }
 
 # Single source of truth for the 6 CI platforms and empirical time-balanced shard split:
-# 19 total concurrent bench jobs (within 20-job cap) with 5 macOS jobs (1+4, macOS cap).
+# 19 total concurrent bench jobs (within 20-job cap) with 5 macOS jobs (2+3, macOS cap).
 PLATFORM_SPECS: tuple[dict, ...] = (
     {
         "name": "Linux ARM64",
@@ -323,7 +323,7 @@ PLATFORM_SPECS: tuple[dict, ...] = (
         "target": "macos-arm64",
         "os_name": "macOS",
         "arch_name": "arm64",
-        "auto_shards": 1,
+        "auto_shards": 2,
     },
     {
         "name": "macOS x86_64 (Intel)",
@@ -332,7 +332,7 @@ PLATFORM_SPECS: tuple[dict, ...] = (
         "target": "macos-x64",
         "os_name": "macOS",
         "arch_name": "x86_64",
-        "auto_shards": 4,
+        "auto_shards": 3,
     },
     {
         "name": "Windows x86_64",
@@ -532,6 +532,8 @@ def build_benchmark_payload(results: dict, meta: dict | None = None) -> dict:
         meta_obj["host"] = meta["host"]
     if meta.get("hosts") is not None:
         meta_obj["hosts"] = meta["hosts"]
+    if meta.get("shards") is not None:
+        meta_obj["shards"] = meta["shards"]
 
     return {
         "metadata": meta_obj,
@@ -1135,6 +1137,17 @@ def merge_platform_shards(
     if list(merged_parsed) != ordered_benches:
         raise ValueError(f"{platform_id}: merged crosslang.txt order mismatch")
 
+    shards_meta: list[dict] = []
+    for idx, total, _content, _id, _tc, shard_parsed, _rss, host_meta in parsed_shards:
+        shard_entry: dict = {
+            "shard": idx,
+            "shard_total": total,
+            "benches": list(shard_parsed.keys()),
+        }
+        if host_meta is not None:
+            shard_entry["host"] = host_meta
+        shards_meta.append(shard_entry)
+
     meta = {
         "toolchains": merged_toolchains,
         "rss_method": first_rss_method or "unrecorded",
@@ -1143,6 +1156,7 @@ def merge_platform_shards(
         "arch": resolved_arch,
         "platform_id": platform_id,
         "platform_name": resolved_platform_name,
+        "shards": shards_meta,
     }
     if hosts:
         meta["host"] = hosts[0]
