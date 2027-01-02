@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 
 NATIVE_KEYS = ("c_wall_ms", "cpp_wall_ms", "rust_wall_ms")
+NATIVE_PEER_PREFIXES = ("clang ", "gcc ", "clang++ ", "g++ ", "rustc ")
 REPORT_PATTERN = re.compile(r"^benchmark-reports-([a-z0-9_-]+)$")
 
 
@@ -137,10 +138,48 @@ def _compute_platform_geomeans(
     return rows
 
 
+def _extract_best_factor(old_b: dict, new_b: dict, baseline: str) -> float | None:
+    old_impls = old_b.get("implementations")
+    new_impls = new_b.get("implementations")
+    if not isinstance(old_impls, dict) or not isinstance(new_impls, dict):
+        return None
+    xu_old_impl = old_impls.get("Xu") if isinstance(old_impls.get("Xu"), dict) else {}
+    xu_new_impl = new_impls.get("Xu") if isinstance(new_impls.get("Xu"), dict) else {}
+    xu_best_old = float(xu_old_impl.get("best_ms") or old_b.get("xu_best_ms") or 0)
+    xu_best_new = float(xu_new_impl.get("best_ms") or new_b.get("xu_best_ms") or 0)
+    if xu_best_old <= 0 or xu_best_new <= 0:
+        return None
+    if baseline == "go":
+        cand_keys = ["go build"]
+    else:
+        cand_keys = [
+            k for k in old_impls
+            if k in new_impls and k.startswith(NATIVE_PEER_PREFIXES) and "-O0" not in k
+        ]
+    old_peers: list[float] = []
+    new_peers: list[float] = []
+    for k in cand_keys:
+        oi = old_impls.get(k)
+        ni = new_impls.get(k)
+        if not isinstance(oi, dict) or not isinstance(ni, dict):
+            continue
+        ob = float(oi.get("best_ms") or 0)
+        nb = float(ni.get("best_ms") or 0)
+        if ob > 0 and nb > 0:
+            old_peers.append(ob)
+            new_peers.append(nb)
+    if not old_peers or not new_peers:
+        return None
+    return (xu_best_new / min(new_peers)) / (xu_best_old / min(old_peers))
+
+
 def _compare_pair(
     old_b: dict,
     new_b: dict,
     peer_keys: tuple[str, ...],
+    *,
+    baseline: str = "native",
+    confirm_with_best: bool = True,
 ) -> tuple[float, float, float] | None:
     xu_old = float(old_b.get("xu_wall_ms") or 0)
     xu_new = float(new_b.get("xu_wall_ms") or 0)
@@ -156,7 +195,12 @@ def _compare_pair(
     best_new = min(float(new_b[k]) for k in shared_peers)
     ratio_old = xu_old / best_old
     ratio_new = xu_new / best_new
-    return ratio_old, ratio_new, ratio_new / ratio_old
+    wall_factor = ratio_new / ratio_old
+    if confirm_with_best:
+        best_factor = _extract_best_factor(old_b, new_b, baseline)
+        if best_factor is not None:
+            return ratio_old, ratio_new, min(wall_factor, best_factor)
+    return ratio_old, ratio_new, wall_factor
 
 
 def compare_run_dirs(
@@ -167,6 +211,7 @@ def compare_run_dirs(
     min_platforms: int = 2,
     single_platform_threshold: float = 0.25,
     exclude: set[str] | None = None,
+    confirm_with_best: bool = True,
 ) -> tuple[list[str], list[PlatformGeomeanDelta], list[WorkloadRegression], list[WorkloadRegression]]:
     """Return shared platforms, platform geomean deltas, multi-platform and single-platform regressions."""
     old_plats = load_run_platforms(old_dir)
@@ -212,7 +257,13 @@ def compare_run_dirs(
                     continue
                 if baseline == "go" and not _is_concurrency(old_b, new_b):
                     continue
-                res = _compare_pair(old_b, new_b, peer_keys)
+                res = _compare_pair(
+                    old_b,
+                    new_b,
+                    peer_keys,
+                    baseline=baseline,
+                    confirm_with_best=confirm_with_best,
+                )
                 if res is None:
                     continue
                 ratio_old, ratio_new, factor = res
@@ -355,10 +406,79 @@ def collect_bench_shard_notes(
     return notes
 
 
-def _format_platform_detail(p: PlatformComparison, bench: str, bench_shard_notes: dict[tuple[str, str], str] | None) -> str:
+def collect_bench_cpu_changed(
+    old_dir: Path, new_dir: Path, shared_plats: list[str] | None = None
+) -> set[tuple[str, str]]:
+    """Return ``(platform, bench)`` pairs whose shard CPU model or core count changed."""
+    old_plats = load_run_platforms(old_dir)
+    new_plats = load_run_platforms(new_dir)
+    plats = shared_plats if shared_plats is not None else sorted(set(old_plats) & set(new_plats))
+    changed: set[tuple[str, str]] = set()
+    for pid in plats:
+        old_shards = _extract_bench_shards(old_plats.get(pid, {}))
+        new_shards = _extract_bench_shards(new_plats.get(pid, {}))
+        for bench in set(old_shards) & set(new_shards):
+            o_host = old_shards[bench][2]
+            n_host = new_shards[bench][2]
+            if o_host is None or n_host is None:
+                continue
+            o_s = (str(o_host.get("cpu_model") or "unknown"), int(o_host.get("logical_cpus") or 0))
+            n_s = (str(n_host.get("cpu_model") or "unknown"), int(n_host.get("logical_cpus") or 0))
+            if o_s != n_s:
+                changed.add((pid, bench))
+    return changed
+
+
+def collect_text_deltas(
+    old_dir: Path, new_dir: Path, shared_plats: list[str] | None = None
+) -> dict[tuple[str, str], int]:
+    """Return ``new_text_bytes - old_text_bytes`` for ``(platform, bench)`` when available."""
+    old_plats = load_run_platforms(old_dir)
+    new_plats = load_run_platforms(new_dir)
+    plats = shared_plats if shared_plats is not None else sorted(set(old_plats) & set(new_plats))
+    deltas: dict[tuple[str, str], int] = {}
+    for pid in plats:
+        old_map = {b["name"]: b for b in old_plats[pid].get("benches", []) if b.get("name")}
+        new_map = {b["name"]: b for b in new_plats[pid].get("benches", []) if b.get("name")}
+        for bench in set(old_map) & set(new_map):
+            o_xu = (old_map[bench].get("implementations") or {}).get("Xu")
+            n_xu = (new_map[bench].get("implementations") or {}).get("Xu")
+            if not isinstance(o_xu, dict) or not isinstance(n_xu, dict):
+                continue
+            ot = int(o_xu.get("text_bytes") or 0)
+            nt = int(n_xu.get("text_bytes") or 0)
+            if ot > 0 and nt > 0:
+                deltas[(pid, bench)] = nt - ot
+    return deltas
+
+
+def split_host_drift_single_regressions(
+    single_regs: list[WorkloadRegression],
+    cpu_changed: set[tuple[str, str]],
+) -> tuple[list[WorkloadRegression], list[WorkloadRegression]]:
+    """Split single-platform regressions into actionable vs cross-CPU host-drift shifts."""
+    actionable: list[WorkloadRegression] = []
+    drift_only: list[WorkloadRegression] = []
+    for reg in single_regs:
+        if reg.platforms and all((p.platform, reg.bench) in cpu_changed for p in reg.platforms):
+            drift_only.append(reg)
+        else:
+            actionable.append(reg)
+    return actionable, drift_only
+
+
+def _format_platform_detail(
+    p: PlatformComparison,
+    bench: str,
+    bench_shard_notes: dict[tuple[str, str], str] | None,
+    text_deltas: dict[tuple[str, str], int] | None = None,
+) -> str:
     note = bench_shard_notes.get((p.platform, bench)) if bench_shard_notes else None
     tag = f" [{note}]" if note else ""
-    return f"`{p.platform}`{tag}: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**)"
+    dt_tag = ""
+    if text_deltas is not None and (p.platform, bench) in text_deltas:
+        dt_tag = f" (Δ.text {text_deltas[(p.platform, bench)]:+d}B)"
+    return f"`{p.platform}`{tag}: {p.ratio_old:.2f}x -> {p.ratio_new:.2f}x (**{p.regression_factor:.2f}x**){dt_tag}"
 
 
 def format_markdown_report(
@@ -372,12 +492,16 @@ def format_markdown_report(
     single_platform_threshold: float,
     host_drift: list[str] | None = None,
     bench_shard_notes: dict[tuple[str, str], str] | None = None,
+    host_drift_single_regressions: list[WorkloadRegression] | None = None,
+    text_deltas: dict[tuple[str, str], int] | None = None,
+    confirm_with_best: bool = True,
 ) -> str:
+    metric_note = " (dual-metric: `min(wall_factor, best_factor)`)" if confirm_with_best else " (`wall_ms` only)"
     lines = [
         "### Cross-Run Xu Regression Audit",
         "",
         f"- **Shared platforms ({len(shared_plats)})**: {', '.join(f'`{p}`' for p in shared_plats)}",
-        f"- **Multi-platform rule**: `(xu_new / peer_new) / (xu_old / peer_old) > {1.0 + threshold:.2f}` on at least `{min_platforms}` platform(s) (`peer` = best of C/C++/Rust for all workloads, plus Go for `concurrency` cohort)",
+        f"- **Multi-platform rule**: `(xu_new / peer_new) / (xu_old / peer_old) > {1.0 + threshold:.2f}`{metric_note} on at least `{min_platforms}` platform(s) (`peer` = best of C/C++/Rust for all workloads, plus Go for `concurrency` cohort)",
         f"- **Single-platform alert rule**: `> {1.0 + single_platform_threshold:.2f}` on 1+ platform(s)",
     ]
     if host_drift:
@@ -407,7 +531,7 @@ def format_markdown_report(
         lines.append("|---|---|---|---:|---:|---|")
         for reg in regressions:
             details = ", ".join(
-                _format_platform_detail(p, reg.bench, bench_shard_notes)
+                _format_platform_detail(p, reg.bench, bench_shard_notes, text_deltas)
                 for p in reg.platforms
             )
             lines.append(
@@ -425,7 +549,23 @@ def format_markdown_report(
         lines.append("|---|---|---|---:|---:|---|")
         for reg in single_regressions:
             details = ", ".join(
-                _format_platform_detail(p, reg.bench, bench_shard_notes)
+                _format_platform_detail(p, reg.bench, bench_shard_notes, text_deltas)
+                for p in reg.platforms
+            )
+            lines.append(
+                f"| `{reg.bench}` | {reg.category or '-'} | `{reg.baseline}` | "
+                f"{len(reg.platforms)}/{len(shared_plats)} | {reg.max_factor:.2f}x | {details} |"
+            )
+
+    if host_drift_single_regressions:
+        lines.append("")
+        lines.append("#### Host-Drift Single-Platform Shifts (Informational)")
+        lines.append("")
+        lines.append("| Workload | Category | Baseline | Flagged | Max factor | Platform details (old -> new, factor) |")
+        lines.append("|---|---|---|---:|---:|---|")
+        for reg in host_drift_single_regressions:
+            details = ", ".join(
+                _format_platform_detail(p, reg.bench, bench_shard_notes, text_deltas)
                 for p in reg.platforms
             )
             lines.append(
@@ -447,6 +587,13 @@ def main(argv: list[str] | None = None) -> int:
         default=0.25,
         help="Relative severe threshold for single-platform alerts (default: 0.25)",
     )
+    ap.add_argument(
+        "--no-best-confirm",
+        dest="confirm_with_best",
+        action="store_false",
+        default=True,
+        help="disable dual-metric best_ms confirmation and alert on raw wall_ms alone",
+    )
     ap.add_argument("--exclude", default="", help="Comma-separated workload names to exclude")
     ap.add_argument("--out", type=Path, default=None, help="Optional file path to write the Markdown report")
     ap.add_argument("--fail", "--fail-on-regression", dest="fail", action="store_true", help="Exit 1 if any regression or severe alert is flagged")
@@ -460,25 +607,32 @@ def main(argv: list[str] | None = None) -> int:
         min_platforms=args.min_platforms,
         single_platform_threshold=args.single_platform_threshold,
         exclude=exclude,
+        confirm_with_best=args.confirm_with_best,
     )
     host_drift = collect_host_drift(args.old, args.new, shared_plats)
     bench_shard_notes = collect_bench_shard_notes(args.old, args.new, shared_plats)
+    cpu_changed = collect_bench_cpu_changed(args.old, args.new, shared_plats)
+    text_deltas = collect_text_deltas(args.old, args.new, shared_plats)
+    actionable_single, drift_single = split_host_drift_single_regressions(single_regressions, cpu_changed)
     report = format_markdown_report(
         shared_plats,
         geomeans,
         regressions,
-        single_regressions,
+        actionable_single,
         threshold=args.threshold,
         min_platforms=args.min_platforms,
         single_platform_threshold=args.single_platform_threshold,
         host_drift=host_drift,
         bench_shard_notes=bench_shard_notes,
+        host_drift_single_regressions=drift_single,
+        text_deltas=text_deltas,
+        confirm_with_best=args.confirm_with_best,
     )
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(report + "\n", encoding="utf-8")
     print(report)
-    if args.fail and (regressions or single_regressions):
+    if args.fail and (regressions or actionable_single):
         return 1
     return 0
 

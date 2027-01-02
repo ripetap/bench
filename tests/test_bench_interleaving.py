@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import bench_crosslang as crosslang
 import bench_opt_levels as levels
 
 
@@ -112,6 +113,95 @@ class InterleavedSamplingTests(unittest.TestCase):
             self.assertFalse(errors)
             self.assertEqual(len(rows), 2)
             self.assertEqual(run.call_count, expected_runs)
+
+
+class CrosslangInterleavedTests(unittest.TestCase):
+    def sample(self, wall=0.01, stdout=b"golden\n", rc=0):
+        return SimpleNamespace(wall_s=wall, cpu_s=wall, max_rss_mib=2.0,
+                               stdout=stdout, stderr=b"failure", returncode=rc,
+                               rss_curve=())
+
+    def test_equal_kernels_stay_equal_under_linear_host_drift(self):
+        entries = [(crosslang.XU_BASE, "xu", False), ("clang -O3", "c", False), ("rustc -O3", "rs", False)]
+        order = []
+
+        def drifting(cmd, **kwargs):
+            order.append(cmd[0])
+            return self.sample(wall=0.01 + len(order) * 0.001)
+
+        with patch.object(crosslang, "run_one", side_effect=drifting):
+            stats, errors = crosslang.timed_runs_interleaved(
+                entries, 6, discard_first=True, expect_stdout="golden\n"
+            )
+        self.assertFalse(errors)
+        self.assertEqual(len(order), 21)  # 3 warmups + 6 alternating rounds of 3.
+        self.assertEqual(order[0], "xu")  # XU_BASE runs first during warmup.
+        self.assertEqual({k for k in stats}, {crosslang.XU_BASE, "clang -O3", "rustc -O3"})
+        # Alternating forward/reverse rounds balance linear drift across all implementations.
+        medians = [row.med_s for row in stats.values()]
+        self.assertAlmostEqual(max(medians), min(medians))
+
+    def test_wrong_output_preserved_across_later_iterations(self):
+        for bad_run in (1, 3, 6):  # warmup, measured run, curve run
+            count = 0
+
+            def transient(cmd, **kwargs):
+                nonlocal count
+                count += 1
+                return self.sample(stdout=b"wrong\n" if count == bad_run else b"golden\n")
+
+            entries = [(crosslang.XU_BASE, "xu", False), ("clang -O3", "c", False)]
+            with patch.object(crosslang, "run_one", side_effect=transient):
+                stats, errors = crosslang.timed_runs_interleaved(
+                    entries, 2, discard_first=True, sample_interval_s=0.005, expect_stdout="golden\n"
+                )
+            self.assertFalse(errors)
+            owner = crosslang.XU_BASE if bad_run in (1, 3, 6) else "clang -O3"
+            self.assertEqual(stats[owner].stdout, "wrong\n")
+
+    def test_failed_peer_isolated_and_transient_socket_error_retried(self):
+        calls = {"xu": 0, "c": 0, "rs": 0}
+
+        def behavior(cmd, **kwargs):
+            name = cmd[0]
+            calls[name] += 1
+            if name == "c":
+                return self.sample(rc=7)
+            if name == "rs" and calls["rs"] == 1:
+                s = self.sample(rc=1)
+                s.stderr = b"connection reset by peer"
+                return s
+            return self.sample(wall=0.02)
+
+        entries = [(crosslang.XU_BASE, "xu", False), ("clang -O3", "c", False), ("rustc -O3", "rs", False)]
+        with (
+            patch.object(crosslang, "run_one", side_effect=behavior),
+            patch.object(crosslang.time, "sleep") as sleep_mock,
+        ):
+            stats, errors = crosslang.timed_runs_interleaved(
+                entries, 2, discard_first=False, loopback_workload=True
+            )
+        self.assertIn("clang -O3", errors)
+        self.assertEqual(set(stats), {crosslang.XU_BASE, "rustc -O3"})
+        self.assertEqual(calls["rs"], 3)  # 1 failed transient + 2 good measured samples
+        sleep_mock.assert_called_once_with(crosslang.TRANSIENT_RETRY_COOLDOWN_S)
+
+    def test_adaptive_extra_rounds_extend_noisy_or_short_entries(self):
+        entries = [(crosslang.XU_BASE, "xu", False), ("clang -O3", "c", False)]
+        seq = {"xu": [0.010, 0.020, 0.020, 0.011, 0.011], "c": [0.050, 0.050, 0.050, 0.050]}
+        idx = {"xu": 0, "c": 0}
+
+        def stub(cmd, **kwargs):
+            k = cmd[0]
+            w = seq[k][min(idx[k], len(seq[k]) - 1)]
+            idx[k] += 1
+            return self.sample(wall=w)
+
+        with patch.object(crosslang, "run_one", side_effect=stub), patch.object(crosslang.time, "sleep"):
+            stats, errors = crosslang.timed_runs_interleaved(entries, 3, adaptive_max_iters=5)
+        self.assertFalse(errors)
+        self.assertEqual(stats[crosslang.XU_BASE].iters, 5)
+        self.assertEqual(stats["clang -O3"].iters, 3)
 
 
 if __name__ == "__main__":

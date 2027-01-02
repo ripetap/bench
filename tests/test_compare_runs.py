@@ -353,3 +353,158 @@ def test_compare_runs_annotates_per_shard_host_attribution(tmp_path: Path):
     assert "`linux-x64` [S1/3 AMD EPYC 7763 (4c) -> S1/3 AMD EPYC 9V74 (4c)]" in report
     assert "`linux-arm64`: 1.00x -> 1.30x" in report
 
+
+def test_compare_runs_best_ms_confirmation_suppresses_vm_steal_spike(tmp_path: Path):
+    old_json = tmp_path / "old-best.json"
+    new_json = tmp_path / "new-best.json"
+    old_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "macos-x64": {
+                        "benches": [
+                            {
+                                "name": "steal_spike",
+                                "category": "string",
+                                "xu_wall_ms": 10.0,
+                                "c_wall_ms": 10.0,
+                                "implementations": {
+                                    "Xu": {"wall_ms": 10.0, "best_ms": 10.0, "text_bytes": 12000},
+                                    "clang -O3": {"wall_ms": 10.0, "best_ms": 10.0, "text_bytes": 8000},
+                                },
+                            },
+                            {
+                                "name": "real_reg",
+                                "category": "graphics",
+                                "xu_wall_ms": 10.0,
+                                "c_wall_ms": 10.0,
+                                "implementations": {
+                                    "Xu": {"wall_ms": 10.0, "best_ms": 10.0, "text_bytes": 12000},
+                                    "clang -O3": {"wall_ms": 10.0, "best_ms": 10.0, "text_bytes": 8000},
+                                },
+                            },
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "macos-x64": {
+                        "benches": [
+                            {
+                                "name": "steal_spike",
+                                "category": "string",
+                                "xu_wall_ms": 13.5,
+                                "c_wall_ms": 10.0,
+                                "implementations": {
+                                    "Xu": {"wall_ms": 13.5, "best_ms": 9.5, "text_bytes": 12000},
+                                    "clang -O3": {"wall_ms": 10.0, "best_ms": 10.0, "text_bytes": 8000},
+                                },
+                            },
+                            {
+                                "name": "real_reg",
+                                "category": "graphics",
+                                "xu_wall_ms": 13.5,
+                                "c_wall_ms": 10.0,
+                                "implementations": {
+                                    "Xu": {"wall_ms": 13.5, "best_ms": 13.0, "text_bytes": 12132},
+                                    "clang -O3": {"wall_ms": 10.0, "best_ms": 10.0, "text_bytes": 8000},
+                                },
+                            },
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    _shared, _gm, regs, single_regs = compare_runs.compare_run_dirs(old_json, new_json)
+    assert regs == []
+    assert [r.bench for r in single_regs] == ["real_reg"]
+    assert round(single_regs[0].max_factor, 2) == 1.30
+
+    _shared2, _gm2, _regs2, raw_single = compare_runs.compare_run_dirs(
+        old_json, new_json, confirm_with_best=False
+    )
+    assert sorted(r.bench for r in raw_single) == ["real_reg", "steal_spike"]
+
+    text_deltas = compare_runs.collect_text_deltas(old_json, new_json)
+    assert text_deltas == {("macos-x64", "steal_spike"): 0, ("macos-x64", "real_reg"): 132}
+    report = compare_runs.format_markdown_report(
+        ["macos-x64"], [], [], single_regs,
+        threshold=0.15, min_platforms=2, single_platform_threshold=0.25,
+        text_deltas=text_deltas,
+    )
+    assert "(Δ.text +132B)" in report
+
+
+def test_compare_runs_splits_cross_cpu_single_platform_shifts_from_fail(tmp_path: Path):
+    old_json = tmp_path / "old-cpu.json"
+    new_json = tmp_path / "new-cpu.json"
+    h_7763 = {"cpu_model": "AMD EPYC 7763", "logical_cpus": 4}
+    h_9v74 = {"cpu_model": "AMD EPYC 9V74", "logical_cpus": 4}
+    old_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "linux-x64": {
+                        "metadata": {
+                            "hosts": [h_7763],
+                            "shards": [
+                                {"shard": 1, "shard_total": 2, "host": h_7763, "benches": ["cpu_shift"]},
+                                {"shard": 2, "shard_total": 2, "host": h_7763, "benches": ["same_cpu"]},
+                            ],
+                        },
+                        "benches": [
+                            {"name": "cpu_shift", "category": "control", "xu_wall_ms": 10.0, "c_wall_ms": 10.0},
+                            {"name": "same_cpu", "category": "algo", "xu_wall_ms": 10.0, "c_wall_ms": 10.0},
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_json.write_text(
+        json.dumps(
+            {
+                "platforms": {
+                    "linux-x64": {
+                        "metadata": {
+                            "hosts": [h_7763, h_9v74],
+                            "shards": [
+                                {"shard": 1, "shard_total": 2, "host": h_9v74, "benches": ["cpu_shift"]},
+                                {"shard": 2, "shard_total": 2, "host": h_7763, "benches": ["same_cpu"]},
+                            ],
+                        },
+                        "benches": [
+                            {"name": "cpu_shift", "category": "control", "xu_wall_ms": 14.0, "c_wall_ms": 10.0},
+                            {"name": "same_cpu", "category": "algo", "xu_wall_ms": 14.0, "c_wall_ms": 10.0},
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cpu_changed = compare_runs.collect_bench_cpu_changed(old_json, new_json)
+    assert cpu_changed == {("linux-x64", "cpu_shift")}
+    out_md = tmp_path / "report.md"
+    # Excluding same_cpu leaves only cross-CPU shift -> --fail exits 0 and emits informational section.
+    rc_drift_only = compare_runs.main(
+        ["--old", str(old_json), "--new", str(new_json), "--exclude", "same_cpu", "--out", str(out_md), "--fail"]
+    )
+    assert rc_drift_only == 0
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "#### Host-Drift Single-Platform Shifts (Informational)" in md_text
+    assert "`cpu_shift`" in md_text
+
+    # Including same_cpu must still fail --fail.
+    rc_same_cpu = compare_runs.main(["--old", str(old_json), "--new", str(new_json), "--fail"])
+    assert rc_same_cpu == 1
+

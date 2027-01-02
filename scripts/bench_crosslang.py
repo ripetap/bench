@@ -663,6 +663,210 @@ def timed_runs(
     )
 
 
+def timed_runs_interleaved(
+    entries: list[tuple[str, str, bool]],
+    n: int,
+    *,
+    discard_first: bool = False,
+    sample_interval_s: float | None = None,
+    cwd: Path | None = None,
+    before_run=None,
+    adaptive_max_iters: int = 0,
+    expect_stdout: str | None = None,
+    loopback_workload: bool = False,
+    log_fn=None,
+) -> tuple[dict[str, RunStats], dict[str, BaseException]]:
+    """Run timing rounds interleaved across implementations of one benchmark.
+
+    Each entry is ``(name, path_str, is_xu_debug_peer)``. Rotation across
+    measured rounds prevents shared-host CPU steal from biasing one language
+    systematically. A mismatching stdout observed during warmup, timing, or
+    RSS-curve collection is preserved so later iterations cannot mask it.
+    """
+    if not entries:
+        return {}, {}
+    exp_norm = expect_stdout.replace("\r\n", "\n") if expect_stdout is not None else None
+
+    def _run_with_retry(name: str, path_str: str, timeout_s: float | None, *, curve: bool = False):
+        last_exc: BaseException | None = None
+        for attempt in range(TRANSIENT_RETRY_ATTEMPTS + 1):
+            try:
+                if before_run is not None:
+                    before_run()
+                s = run_one(
+                    [path_str],
+                    sample_interval_s=sample_interval_s if curve else None,
+                    verify_rss_output=True,
+                    timeout_s=timeout_s,
+                    cwd=cwd,
+                )
+                if timeout_s is not None and s.wall_s >= timeout_s and s.returncode != 0:
+                    raise SystemExit(f"TIMEOUT {path_str}: {s.wall_s:.1f}s >= {timeout_s:.1f}s")
+                if s.returncode != 0:
+                    err = s.stderr.decode("utf-8", "replace")[-400:]
+                    prefix = "curve run failed" if curve else "run failed"
+                    raise SystemExit(f"{prefix} {path_str}: {err}")
+                return s
+            except (SystemExit, RuntimeError) as exc:
+                last_exc = exc
+                if attempt < TRANSIENT_RETRY_ATTEMPTS and is_transient_run_failure(
+                    str(exc), loopback_workload=loopback_workload
+                ):
+                    if log_fn is not None:
+                        log_fn(
+                            f"{name:<22} transient failure, retrying "
+                            f"({attempt + 1}/{TRANSIENT_RETRY_ATTEMPTS}): {exc}"
+                        )
+                    time.sleep(TRANSIENT_RETRY_COOLDOWN_S)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    if len(entries) == 1:
+        name, path_str, _is_dbg = entries[0]
+        for attempt in range(TRANSIENT_RETRY_ATTEMPTS + 1):
+            try:
+                st = timed_runs(
+                    path_str,
+                    n,
+                    discard_first=discard_first,
+                    sample_interval_s=sample_interval_s,
+                    cwd=cwd,
+                    before_run=before_run,
+                    adaptive_max_iters=adaptive_max_iters,
+                )
+                return {name: st}, {}
+            except (SystemExit, RuntimeError) as exc:
+                if attempt < TRANSIENT_RETRY_ATTEMPTS and is_transient_run_failure(
+                    str(exc), loopback_workload=loopback_workload
+                ):
+                    if log_fn is not None:
+                        log_fn(
+                            f"{name:<22} transient failure, retrying "
+                            f"({attempt + 1}/{TRANSIENT_RETRY_ATTEMPTS}): {exc}"
+                        )
+                    time.sleep(TRANSIENT_RETRY_COOLDOWN_S)
+                    continue
+                return {}, {name: exc}
+
+    walls: dict[str, list[float]] = {name: [] for name, _, _ in entries}
+    rss: dict[str, list[float]] = {name: [] for name, _, _ in entries}
+    cpus: dict[str, list[float]] = {name: [] for name, _, _ in entries}
+    outs: dict[str, str] = {name: "" for name, _, _ in entries}
+    bad_outs: dict[str, str] = {}
+    curves: dict[str, tuple[tuple[float, float], ...]] = {name: () for name, _, _ in entries}
+    errors: dict[str, BaseException] = {}
+    active: list[tuple[str, str, bool]] = list(entries)
+    debug_timeout_s: float | None = None
+
+    def _record_stdout(name: str, text: str) -> None:
+        if exp_norm is not None and text.replace("\r\n", "\n") != exp_norm and name not in bad_outs:
+            bad_outs[name] = text
+        outs[name] = text
+
+    def _timeout_for(is_dbg: bool) -> float | None:
+        return debug_timeout_s if is_dbg else None
+
+    def _sample_entry(entry: tuple[str, str, bool], *, keep: bool) -> bool:
+        nonlocal debug_timeout_s
+        name, path_str, is_dbg = entry
+        try:
+            s = _run_with_retry(name, path_str, _timeout_for(is_dbg), curve=False)
+        except (SystemExit, RuntimeError) as exc:
+            errors[name] = exc
+            return False
+        text = s.stdout.decode("utf-8", "replace")
+        _record_stdout(name, text)
+        if name == XU_BASE and debug_timeout_s is None:
+            debug_timeout_s = max(s.wall_s * 5.0, 30.0)
+        if keep:
+            walls[name].append(s.wall_s)
+            rss[name].append(s.max_rss_mib)
+            cpus[name].append(s.cpu_s)
+        return True
+
+    if discard_first:
+        # Put XU_BASE first during warmup so debug peers get their timeout anchor immediately.
+        warmup_order = sorted(active, key=lambda e: 0 if e[0] == XU_BASE else 1)
+        failed_names: set[str] = set()
+        for entry in warmup_order:
+            if not _sample_entry(entry, keep=False):
+                failed_names.add(entry[0])
+        active = [e for e in active if e[0] not in failed_names]
+
+    for r in range(n):
+        if not active:
+            break
+        order = list(reversed(active)) if (r % 2 == 1) else list(active)
+        failed_names = set()
+        for entry in order:
+            if not _sample_entry(entry, keep=True):
+                failed_names.add(entry[0])
+        if failed_names:
+            active = [e for e in active if e[0] not in failed_names]
+
+    if adaptive_max_iters > n and active:
+        need = [
+            e for e in active
+            if walls[e[0]] and (
+                median(walls[e[0]]) < 0.005
+                or (min(walls[e[0]]) > 0 and (median(walls[e[0]]) / min(walls[e[0]])) > 1.15)
+            )
+        ]
+        if any(
+            min(walls[e[0]]) > 0 and (median(walls[e[0]]) / min(walls[e[0]])) > 1.35
+            for e in need
+        ):
+            time.sleep(0.05)
+        extra_round = 0
+        while need:
+            need = [e for e in need if len(walls[e[0]]) < adaptive_max_iters]
+            if not need:
+                break
+            order = list(reversed(need)) if (extra_round % 2 == 1) else list(need)
+            failed_names = set()
+            for entry in order:
+                if not _sample_entry(entry, keep=True):
+                    failed_names.add(entry[0])
+            if failed_names:
+                need = [e for e in need if e[0] not in failed_names]
+                active = [e for e in active if e[0] not in failed_names]
+            extra_round += 1
+
+    if sample_interval_s is not None and sample_interval_s > 0 and active:
+        failed_names = set()
+        for name, path_str, is_dbg in active:
+            try:
+                cs = _run_with_retry(name, path_str, _timeout_for(is_dbg), curve=True)
+            except (SystemExit, RuntimeError) as exc:
+                errors[name] = exc
+                failed_names.add(name)
+                continue
+            curves[name] = cs.rss_curve
+            text = cs.stdout.decode("utf-8", "replace")
+            if text:
+                _record_stdout(name, text)
+        if failed_names:
+            active = [e for e in active if e[0] not in failed_names]
+
+    stats: dict[str, RunStats] = {}
+    for name, _path_str, _is_dbg in active:
+        if not walls[name]:
+            continue
+        stats[name] = RunStats(
+            best_s=min(walls[name]),
+            med_s=median(walls[name]),
+            med_rss_mib=median(rss[name]),
+            max_rss_mib=max(rss[name]),
+            med_cpu_s=median(cpus[name]),
+            stdout=bad_outs.get(name, outs[name]),
+            rss_curve=curves[name],
+            iters=len(walls[name]),
+        )
+    return stats, errors
+
+
 def _curve_slug(name: str) -> str:
     return (
         name.replace(" ", "_")
@@ -1186,6 +1390,19 @@ def main():
         help="run once untimed before sampling (drop cold-cache first hit)",
     )
     ap.add_argument(
+        "--interleave",
+        dest="interleave",
+        action="store_true",
+        default=True,
+        help="interleave timing rounds across implementations of each benchmark (default)",
+    )
+    ap.add_argument(
+        "--no-interleave",
+        dest="interleave",
+        action="store_false",
+        help="run all timing iterations per implementation sequentially",
+    )
+    ap.add_argument(
         "--sample-ms",
         type=float,
         default=5.0,
@@ -1312,7 +1529,8 @@ def main():
         else:
             curves_dir = Path(str(Path(args.out)) + ".curves")
     log(
-        f"# run: best+median wall of {args.iters}{disc}; "
+        f"# run: best+median wall of {args.iters}{disc}"
+        f" interleaved={'yes' if args.interleave else 'no'}; "
         f"median peak RSS + CPU(user+sys); compile best-of-{COMPILE_ITERS}; "
         "time ratios use median wall"
     )
@@ -1465,61 +1683,9 @@ def main():
         run_dirs[bench.name] = run_dir
     fail_mismatch = False
     xu_base_s: dict[str, float] = {}
-    for name, bench, cmd, out_bin in jobs:
-        p = run(cmd)
-        if p.returncode != 0:
-            fail_mismatch = True
-            log(
-                f"{name:<22} {bench:<14} {'FAIL':>8} {'':>8} "
-                f"{'':>8} {'':>8} {'':>10}  compile"
-            )
-            detail = "\n".join(x for x in (p.stdout.strip(), p.stderr.strip()) if x)
-            err = detail[-800:] or f'compiler exit status {p.returncode}'
-            log(err)
-            record(name, bench, 'compile_failed', error=err)
-            continue
-        os.chmod(out_bin, 0o755)
-        sz = out_bin.stat().st_size
-        tx_sz = binary_text_bytes(out_bin)
-        timeout = None
-        if name.startswith("xu") and name != XU_BASE and bench in xu_base_s:
-            # Unoptimized references may legitimately be much slower than a
-            # newly optimized product build. Allow ordinary runner jitter;
-            # the timeout detects hangs, while stdout checks detect errors.
-            timeout = max(xu_base_s[bench] * 5.0, 30.0)
-        st = None
-        for attempt in range(TRANSIENT_RETRY_ATTEMPTS + 1):
-            try:
-                st = timed_runs(
-                    str(out_bin),
-                    args.iters,
-                    discard_first=args.discard_first,
-                    sample_interval_s=sample_s,
-                    timeout_s=timeout,
-                    cwd=run_dirs[bench],
-                    before_run=(lambda: wait_for_loopback_capacity(BY_NAME[bench].loopback_connections)) if BY_NAME[bench].loopback_connections else None,
-                    adaptive_max_iters=args.adaptive_max_iters,
-                )
-                break
-            except (SystemExit, RuntimeError) as e:
-                if attempt < TRANSIENT_RETRY_ATTEMPTS and is_transient_run_failure(
-                    str(e), loopback_workload=bool(BY_NAME[bench].loopback_connections)
-                ):
-                    log(
-                        f"{name:<22} {bench:<14} transient failure, retrying "
-                        f"({attempt + 1}/{TRANSIENT_RETRY_ATTEMPTS}): {e}"
-                    )
-                    time.sleep(TRANSIENT_RETRY_COOLDOWN_S)
-                    continue
-                log(
-                    f"{name:<22} {bench:<14} {'FAIL':>8} {'':>8} "
-                    f"{'':>8} {'':>8} {sz:10d}  {e}"
-                )
-                fail_mismatch = True
-                record(name, bench, 'measurement_failed' if isinstance(e, RuntimeError) else 'run_failed', error=str(e))
-                break
-        if st is None:
-            continue
+
+    def _emit_result(name: str, bench: str, out_bin: Path, sz: int, tx_sz: int, st: RunStats) -> None:
+        nonlocal fail_mismatch
         if name == XU_BASE:
             xu_base_s[bench] = st.med_s
         exp = BY_NAME[bench].expect
@@ -1565,6 +1731,114 @@ def main():
             if curves_dir is not None:
                 csv_path = curves_dir / f"{bench}__{_curve_slug(name)}.csv"
                 write_curve_csv(csv_path, st.rss_curve)
+
+    def _compile_job(name: str, bench: str, cmd: list[str], out_bin: Path) -> tuple[int, int] | None:
+        nonlocal fail_mismatch
+        p = run(cmd)
+        if p.returncode != 0:
+            fail_mismatch = True
+            log(
+                f"{name:<22} {bench:<14} {'FAIL':>8} {'':>8} "
+                f"{'':>8} {'':>8} {'':>10}  compile"
+            )
+            detail = "\n".join(x for x in (p.stdout.strip(), p.stderr.strip()) if x)
+            err = detail[-800:] or f'compiler exit status {p.returncode}'
+            log(err)
+            record(name, bench, 'compile_failed', error=err)
+            return None
+        os.chmod(out_bin, 0o755)
+        return out_bin.stat().st_size, binary_text_bytes(out_bin)
+
+    def _log_run_error(name: str, bench: str, sz: int, exc: BaseException) -> None:
+        nonlocal fail_mismatch
+        log(
+            f"{name:<22} {bench:<14} {'FAIL':>8} {'':>8} "
+            f"{'':>8} {'':>8} {sz:10d}  {exc}"
+        )
+        fail_mismatch = True
+        record(name, bench, 'measurement_failed' if isinstance(exc, RuntimeError) else 'run_failed', error=str(exc))
+
+    if args.interleave:
+        jobs_by_bench: dict[str, list[tuple[str, str, list[str], Path]]] = {}
+        for job in jobs:
+            jobs_by_bench.setdefault(job[1], []).append(job)
+        for bench_obj in selected:
+            bname = bench_obj.name
+            bjobs = jobs_by_bench.get(bname, [])
+            if not bjobs:
+                continue
+            compiled: list[tuple[str, Path, int, int, bool]] = []
+            for name, bench, cmd, out_bin in bjobs:
+                sizes = _compile_job(name, bench, cmd, out_bin)
+                if sizes is None:
+                    continue
+                sz, tx_sz = sizes
+                compiled.append((name, out_bin, sz, tx_sz, name.startswith("xu") and name != XU_BASE))
+            if not compiled:
+                continue
+            before_hook = (
+                (lambda n=bench_obj.loopback_connections: wait_for_loopback_capacity(n))
+                if bench_obj.loopback_connections
+                else None
+            )
+            stats_map, err_map = timed_runs_interleaved(
+                [(name, str(out_bin), is_dbg) for name, out_bin, _sz, _tx, is_dbg in compiled],
+                args.iters,
+                discard_first=args.discard_first,
+                sample_interval_s=sample_s,
+                cwd=run_dirs[bname],
+                before_run=before_hook,
+                adaptive_max_iters=args.adaptive_max_iters,
+                expect_stdout=bench_obj.expect,
+                loopback_workload=bool(bench_obj.loopback_connections),
+                log_fn=log,
+            )
+            for name, out_bin, sz, tx_sz, _is_dbg in compiled:
+                if name in err_map:
+                    _log_run_error(name, bname, sz, err_map[name])
+                elif name in stats_map:
+                    _emit_result(name, bname, out_bin, sz, tx_sz, stats_map[name])
+    else:
+        for name, bench, cmd, out_bin in jobs:
+            sizes = _compile_job(name, bench, cmd, out_bin)
+            if sizes is None:
+                continue
+            sz, tx_sz = sizes
+            timeout = None
+            if name.startswith("xu") and name != XU_BASE and bench in xu_base_s:
+                # Unoptimized references may legitimately be much slower than a
+                # newly optimized product build. Allow ordinary runner jitter;
+                # the timeout detects hangs, while stdout checks detect errors.
+                timeout = max(xu_base_s[bench] * 5.0, 30.0)
+            st = None
+            for attempt in range(TRANSIENT_RETRY_ATTEMPTS + 1):
+                try:
+                    st = timed_runs(
+                        str(out_bin),
+                        args.iters,
+                        discard_first=args.discard_first,
+                        sample_interval_s=sample_s,
+                        timeout_s=timeout,
+                        cwd=run_dirs[bench],
+                        before_run=(lambda: wait_for_loopback_capacity(BY_NAME[bench].loopback_connections)) if BY_NAME[bench].loopback_connections else None,
+                        adaptive_max_iters=args.adaptive_max_iters,
+                    )
+                    break
+                except (SystemExit, RuntimeError) as e:
+                    if attempt < TRANSIENT_RETRY_ATTEMPTS and is_transient_run_failure(
+                        str(e), loopback_workload=bool(BY_NAME[bench].loopback_connections)
+                    ):
+                        log(
+                            f"{name:<22} {bench:<14} transient failure, retrying "
+                            f"({attempt + 1}/{TRANSIENT_RETRY_ATTEMPTS}): {e}"
+                        )
+                        time.sleep(TRANSIENT_RETRY_COOLDOWN_S)
+                        continue
+                    _log_run_error(name, bench, sz, e)
+                    break
+            if st is None:
+                continue
+            _emit_result(name, bench, out_bin, sz, tx_sz, st)
 
     skip_ct = args.skip_compile_times or args.quick
     if not skip_ct:
